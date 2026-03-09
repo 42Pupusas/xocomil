@@ -1,8 +1,13 @@
 use std::io::{self, Write};
 use std::net::TcpStream;
 
-use super::{RequestHeader, ResponseHeader, StatusCode};
+use super::{ResponseHeader, StatusCode};
 
+/// Write an HTML response with the given status and body.
+///
+/// # Errors
+///
+/// Returns `io::Error` if writing to the stream fails.
 pub fn write_html(stream: &mut TcpStream, status: StatusCode, body: &str) -> io::Result<()> {
     let mut buf = Vec::with_capacity(256 + body.len());
     write!(
@@ -11,7 +16,6 @@ pub fn write_html(stream: &mut TcpStream, status: StatusCode, body: &str) -> io:
          {}: text/html; charset=utf-8\r\n\
          {}: {}\r\n\
          {}: no-cache\r\n\
-         {}: {}\r\n\
          {}: close\r\n\
          \r\n",
         status.code(),
@@ -20,8 +24,6 @@ pub fn write_html(stream: &mut TcpStream, status: StatusCode, body: &str) -> io:
         ResponseHeader::ContentLength.as_str(),
         body.len(),
         ResponseHeader::CacheControl.as_str(),
-        ResponseHeader::Vary.as_str(),
-        RequestHeader::HxRequest.as_str(),
         ResponseHeader::Connection.as_str(),
     )?;
     buf.extend_from_slice(body.as_bytes());
@@ -29,14 +31,29 @@ pub fn write_html(stream: &mut TcpStream, status: StatusCode, body: &str) -> io:
     stream.flush()
 }
 
+/// Write a 200 OK HTML response.
+///
+/// # Errors
+///
+/// Returns `io::Error` if writing to the stream fails.
 pub fn ok(stream: &mut TcpStream, body: &str) -> io::Result<()> {
     write_html(stream, StatusCode::Ok, body)
 }
 
+/// Write a 404 Not Found HTML response.
+///
+/// # Errors
+///
+/// Returns `io::Error` if writing to the stream fails.
 pub fn not_found(stream: &mut TcpStream, body: &str) -> io::Result<()> {
     write_html(stream, StatusCode::NotFound, body)
 }
 
+/// Write a static asset response with aggressive caching.
+///
+/// # Errors
+///
+/// Returns `io::Error` if writing to the stream fails.
 pub fn asset(stream: &mut TcpStream, body: &[u8], mime: &str) -> io::Result<()> {
     let mut buf = Vec::with_capacity(256 + body.len());
     write!(
@@ -60,6 +77,11 @@ pub fn asset(stream: &mut TcpStream, body: &[u8], mime: &str) -> io::Result<()> 
     stream.flush()
 }
 
+/// Write a 405 Method Not Allowed response.
+///
+/// # Errors
+///
+/// Returns `io::Error` if writing to the stream fails.
 pub fn method_not_allowed(stream: &mut TcpStream) -> io::Result<()> {
     write_html(
         stream,
@@ -68,6 +90,11 @@ pub fn method_not_allowed(stream: &mut TcpStream) -> io::Result<()> {
     )
 }
 
+/// Write a 503 Service Unavailable response.
+///
+/// # Errors
+///
+/// Returns `io::Error` if writing to the stream fails.
 pub fn service_unavailable(stream: &mut TcpStream) -> io::Result<()> {
     write_html(stream, StatusCode::ServiceUnavailable, "")
 }

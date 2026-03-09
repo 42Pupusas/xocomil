@@ -2,6 +2,8 @@ use std::fmt;
 use std::io::{self, Read};
 use std::net::TcpStream;
 
+use super::HeaderName;
+
 pub const MAX_HEADER_SIZE: usize = 8192;
 const MAX_HEADERS: usize = 32;
 
@@ -14,6 +16,7 @@ pub enum RequestError {
     MalformedRequestLine,
     UnsupportedMethod,
     InvalidPathEncoding,
+    OffsetOverflow,
 }
 
 impl fmt::Display for RequestError {
@@ -26,6 +29,7 @@ impl fmt::Display for RequestError {
             Self::MalformedRequestLine => write!(f, "malformed request line"),
             Self::UnsupportedMethod => write!(f, "unsupported method"),
             Self::InvalidPathEncoding => write!(f, "invalid path encoding"),
+            Self::OffsetOverflow => write!(f, "header offset exceeds u16 range"),
         }
     }
 }
@@ -49,13 +53,14 @@ impl From<RequestError> for io::Error {
     fn from(e: RequestError) -> Self {
         match e {
             RequestError::Io(e) => e,
-            other => Self::new(io::ErrorKind::InvalidData, other.to_string()),
+            other => Self::new(io::ErrorKind::InvalidData, other),
         }
     }
 }
 
 /// Parsed HTTP/1.1 request (headers only — body is NOT consumed).
 /// Zero-allocation: borrows directly from the caller's read buffer.
+#[must_use]
 pub struct Request<'a> {
     raw: &'a [u8],
     path_range: (u16, u16),
@@ -73,14 +78,18 @@ impl std::fmt::Debug for Request<'_> {
 }
 
 impl<'a> Request<'a> {
+    #[inline]
+    #[must_use]
     pub fn path(&self) -> &'a str {
         let (s, e) = self.path_range;
         // SAFETY: validated as UTF-8 during parsing in parse_headers
         unsafe { std::str::from_utf8_unchecked(&self.raw[s as usize..e as usize]) }
     }
 
-    pub fn header(&self, name: &str) -> Option<&'a str> {
-        let name_bytes = name.as_bytes();
+    #[inline]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn header(&self, name: impl HeaderName) -> Option<&'a str> {
+        let name_bytes = name.as_header_bytes();
         for i in 0..self.header_count as usize {
             let (ns, ne, vs, ve) = self.headers[i];
             let hdr_name = &self.raw[ns as usize..ne as usize];
@@ -97,6 +106,11 @@ impl<'a> Request<'a> {
 
 /// Read HTTP headers from a `TcpStream` into the caller-provided buffer.
 /// Returns the parsed request borrowing from `buf`.
+///
+/// # Errors
+///
+/// Returns `RequestError` if the stream closes prematurely, headers exceed
+/// `MAX_HEADER_SIZE`, or the request is malformed.
 pub fn read_request<'a>(
     stream: &mut TcpStream,
     buf: &'a mut [u8; MAX_HEADER_SIZE],
@@ -135,10 +149,17 @@ fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+#[inline]
 fn off(n: usize) -> Result<u16, RequestError> {
-    u16::try_from(n).map_err(|_| RequestError::MalformedRequestLine)
+    u16::try_from(n).map_err(|_| RequestError::OffsetOverflow)
 }
 
+/// Parse raw HTTP header bytes into a `Request`.
+///
+/// # Errors
+///
+/// Returns `RequestError` if the request line is missing or malformed,
+/// the method is not GET, or the path is not valid UTF-8.
 pub fn parse_headers(header_bytes: &[u8]) -> Result<Request<'_>, RequestError> {
     let line_end = header_bytes
         .windows(2)
@@ -198,6 +219,13 @@ pub fn parse_headers(header_bytes: &[u8]) -> Result<Request<'_>, RequestError> {
                 .position(|&b| b != b' ' && b != b'\t')
                 .unwrap_or(0);
             let value_start = value_raw_start + ws_skip;
+
+            // Trim trailing OWS (RFC 7230 §3.2.6)
+            let value_end = value_start
+                + header_bytes[value_start..value_end]
+                    .iter()
+                    .rposition(|&b| b != b' ' && b != b'\t')
+                    .map_or(0, |p| p + 1);
 
             if std::str::from_utf8(&header_bytes[name_start..name_end]).is_ok()
                 && std::str::from_utf8(&header_bytes[value_start..value_end]).is_ok()
