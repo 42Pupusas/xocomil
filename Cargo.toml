@@ -1,0 +1,18 @@
+[package]
+name = "xocomil"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+httparse = "1"
+
+[[bench]]
+name = "benchmarks"
+harness = false
+
+[[bench]]
+name = "vs_industry"
+harness = false
