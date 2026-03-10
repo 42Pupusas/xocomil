@@ -186,13 +186,16 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     /// Write the full response (headers + in-memory body).
     ///
     /// Automatically appends a `Content-Length` header matching `body.len()`
-    /// unless the caller already set one.
+    /// unless the caller already set one. If a manual `Content-Length` was
+    /// set, it **must** match `body.len()` or an error is returned (a
+    /// mismatch would produce malformed HTTP framing).
     ///
     /// Does **not** flush the writer — the caller controls flushing.
     ///
     /// # Errors
     ///
-    /// Returns `io::Error` if writing to the writer fails.
+    /// Returns `io::Error` if writing to the writer fails, or if a
+    /// manually-set `Content-Length` does not match the body length.
     pub fn write(self, writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
         // Status line
         writer.write_all(self.status.status_line())?;
@@ -203,6 +206,14 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
             let hdr = &self.headers[i];
             if hdr.name().eq_ignore_ascii_case(b"Content-Length") {
                 has_content_length = true;
+                // Validate that the manual Content-Length matches the body.
+                let expected = format_usize(body.len());
+                if hdr.value() != expected.as_bytes() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Content-Length header does not match body length",
+                    ));
+                }
             }
             writer.write_all(hdr.name())?;
             writer.write_all(b": ")?;
@@ -227,14 +238,29 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
 
     /// Write headers, then stream the body from a reader.
     ///
-    /// The caller must set `Content-Length` (or use chunked encoding)
-    /// before calling this — the response doesn't infer it from the reader.
+    /// The caller **must** set `Content-Length` or `Transfer-Encoding`
+    /// before calling this — the response cannot infer framing from the
+    /// reader. Returns an error if neither is present, since the resulting
+    /// response would have ambiguous message boundaries.
+    ///
     /// Does **not** flush — the caller controls flushing.
     ///
     /// # Errors
     ///
-    /// Returns `io::Error` if writing or reading fails.
+    /// Returns `io::Error` if writing or reading fails, or if neither
+    /// `Content-Length` nor `Transfer-Encoding` is set.
     pub fn write_streaming(self, writer: &mut impl Write, body: &mut impl Read) -> io::Result<()> {
+        let has_framing = (0..self.header_count).any(|i| {
+            let name = self.headers[i].name();
+            name.eq_ignore_ascii_case(b"Content-Length")
+                || name.eq_ignore_ascii_case(b"Transfer-Encoding")
+        });
+        if !has_framing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "streaming response requires Content-Length or Transfer-Encoding header",
+            ));
+        }
         self.write_headers_to(writer)?;
         io::copy(body, writer)?;
         Ok(())
@@ -399,6 +425,8 @@ mod tests {
         Response::<16>::new(StatusCode::Ok)
             .header("Content-Type", b"application/octet-stream")
             .unwrap()
+            .header("Content-Length", b"16")
+            .unwrap()
             .write_streaming(&mut out, &mut reader)
             .unwrap();
 
@@ -413,6 +441,8 @@ mod tests {
         let mut out = Vec::new();
 
         Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"0")
+            .unwrap()
             .write_streaming(&mut out, &mut reader)
             .unwrap();
 
@@ -535,5 +565,72 @@ mod tests {
             b"hello",
         );
         assert_eq!(resp.matches("Content-Length").count(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Content-Length mismatch prevention
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rejects_content_length_mismatch() {
+        let mut out = Vec::new();
+        let err = Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"999")
+            .unwrap()
+            .write(&mut out, b"hello")
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn accepts_correct_manual_content_length() {
+        let mut out = Vec::new();
+        Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"5")
+            .unwrap()
+            .write(&mut out, b"hello")
+            .unwrap();
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.contains("Content-Length: 5\r\n"));
+        assert!(resp.ends_with("hello"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Streaming framing requirement
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn streaming_rejects_missing_framing() {
+        let mut reader = &b"body"[..];
+        let mut out = Vec::new();
+        let err = Response::<16>::new(StatusCode::Ok)
+            .write_streaming(&mut out, &mut reader)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn streaming_accepts_content_length() {
+        let mut reader = &b"body"[..];
+        let mut out = Vec::new();
+        Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"4")
+            .unwrap()
+            .write_streaming(&mut out, &mut reader)
+            .unwrap();
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.ends_with("body"));
+    }
+
+    #[test]
+    fn streaming_accepts_transfer_encoding() {
+        let mut reader = &b"4\r\nbody\r\n0\r\n\r\n"[..];
+        let mut out = Vec::new();
+        Response::<16>::new(StatusCode::Ok)
+            .header("Transfer-Encoding", b"chunked")
+            .unwrap()
+            .write_streaming(&mut out, &mut reader)
+            .unwrap();
+        assert!(!out.is_empty());
     }
 }

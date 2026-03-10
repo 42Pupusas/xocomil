@@ -45,6 +45,12 @@ pub trait HttpValidate {
 
     /// Returns `true` if the slice contains no control characters
     /// (0x00–0x1F, 0x7F). Used for request-target validation.
+    ///
+    /// **Note:** High bytes (0x80–0xFF) are permitted per RFC 7230, which
+    /// treats request-targets as opaque octets. Callers that interpret
+    /// the path as UTF-8 or apply percent-decoding should perform their
+    /// own validation to prevent encoding-confusion attacks (e.g. overlong
+    /// UTF-8 sequences being decoded as path separators).
     fn is_valid_request_target(&self) -> bool;
 
     /// Trim leading and trailing optional whitespace (SP / HTAB)

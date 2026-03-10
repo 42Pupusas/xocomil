@@ -109,6 +109,21 @@ fn trim_and_validate_value(raw: &[u8]) -> Result<&[u8], RequestError> {
     Ok(value)
 }
 
+/// Result of [`Request::read`]: the parsed request plus metadata about
+/// how many bytes were consumed from the reader.
+#[derive(Debug)]
+pub struct ReadRequest<'buf, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
+    /// The parsed HTTP request.
+    pub request: Request<'buf, MAX_HDRS>,
+    /// Byte offset in the buffer where the request body begins
+    /// (immediately after the `\r\n\r\n` header terminator).
+    pub body_offset: usize,
+    /// Total number of bytes read into the buffer. Bytes in
+    /// `buf[body_offset..bytes_read]` are the start of the body
+    /// (if any) that arrived in the same read as the headers.
+    pub bytes_read: usize,
+}
+
 /// Parsed HTTP/1.1 request (headers only — body is NOT consumed).
 /// Zero-copy: all slices borrow directly from the caller's buffer.
 ///
@@ -226,10 +241,20 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     }
 
     /// Read HTTP headers from a reader into the caller-provided buffer.
-    /// Returns the parsed request borrowing from `buf`.
+    /// Returns a [`ReadRequest`] containing the parsed request, the byte
+    /// offset where the body begins, and the total bytes read.
+    ///
+    /// Any body bytes that arrived in the same read as the headers are
+    /// available in `buf[result.body_offset..result.bytes_read]`.
     ///
     /// Both `BUF_SIZE` and `MAX_HDRS` can be customised via const generics.
     /// Defaults are [`DEFAULT_MAX_HEADER_SIZE`] and [`DEFAULT_MAX_HEADERS`].
+    ///
+    /// **Note:** This function does not enforce any timeout. Callers should
+    /// set a read timeout on the underlying reader (e.g.
+    /// [`TcpStream::set_read_timeout`](std::net::TcpStream::set_read_timeout))
+    /// to defend against slowloris-style attacks where a client sends data
+    /// very slowly to hold connections open.
     ///
     /// # Errors
     ///
@@ -238,7 +263,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     pub fn read<const BUF_SIZE: usize>(
         reader: &mut impl Read,
         buf: &'buf mut [u8; BUF_SIZE],
-    ) -> Result<Self, RequestError> {
+    ) -> Result<ReadRequest<'buf, MAX_HDRS>, RequestError> {
         let mut filled = 0;
 
         let header_end = loop {
@@ -258,7 +283,12 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             }
         };
 
-        Self::parse(&buf[..header_end])
+        let request = Self::parse(&buf[..header_end])?;
+        Ok(ReadRequest {
+            request,
+            body_offset: header_end,
+            bytes_read: filled,
+        })
     }
 
     /// Parse raw HTTP header bytes into a `Request`.
@@ -354,8 +384,13 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
                 }
             }
 
-            // Track Transfer-Encoding and Content-Length for conflict detection.
+            // Track Transfer-Encoding and Content-Length for conflict and
+            // duplicate detection. Duplicate Transfer-Encoding headers are
+            // a request smuggling vector (RFC 7230 §3.3.3 item 3).
             if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
+                if has_transfer_encoding {
+                    return Err(RequestError::DuplicateHeader);
+                }
                 has_transfer_encoding = true;
             }
             if name.eq_ignore_ascii_case(b"Content-Length") {
@@ -838,9 +873,25 @@ mod tests {
         let data = b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let mut cursor = std::io::Cursor::new(&data[..]);
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
-        let req: Request = Request::read(&mut cursor, &mut buf).unwrap();
-        assert_eq!(req.path(), b"/hello");
-        assert_eq!(req.header("Host"), Some(&b"localhost"[..]));
+        let result: ReadRequest = Request::read(&mut cursor, &mut buf).unwrap();
+        assert_eq!(result.request.path(), b"/hello");
+        assert_eq!(result.request.header("Host"), Some(&b"localhost"[..]));
+        assert_eq!(result.body_offset, data.len());
+        assert_eq!(result.bytes_read, data.len());
+    }
+
+    #[test]
+    fn read_returns_body_offset() {
+        let data = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nbody data here";
+        let mut cursor = std::io::Cursor::new(&data[..]);
+        let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
+        let result: ReadRequest = Request::read(&mut cursor, &mut buf).unwrap();
+        let header_len = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".len();
+        assert_eq!(result.body_offset, header_len);
+        // Extract offsets before dropping the borrow on buf.
+        let (body_off, bytes_read) = (result.body_offset, result.bytes_read);
+        drop(result);
+        assert_eq!(&buf[body_off..bytes_read], b"body data here");
     }
 
     #[test]
@@ -941,6 +992,13 @@ mod tests {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
         assert!(matches!(err, RequestError::ConflictingHeaders));
+    }
+
+    #[test]
+    fn rejects_duplicate_transfer_encoding() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::DuplicateHeader));
     }
 
     #[test]

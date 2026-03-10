@@ -11,15 +11,20 @@
 /// The lifetime parameter ensures that enum variants (which return
 /// `&'static str`) and string slices both work correctly when the
 /// name needs to be stored.
-pub trait HeaderName<'name>: Copy {
+///
+/// This trait is **sealed** — it cannot be implemented outside this crate.
+/// This allows the default [`as_header_str`](Self::as_header_str) method
+/// to use unchecked UTF-8 conversion safely, since all in-crate
+/// implementations are guaranteed to produce valid UTF-8.
+pub trait HeaderName<'name>: Copy + private::Sealed {
     /// Return the header name as bytes.
     fn as_header_bytes(self) -> &'name [u8];
 
     /// Return the header name as a string slice.
     #[inline]
     fn as_header_str(self) -> &'name str {
-        // Safety: all implementations produce valid UTF-8 (enum variants
-        // return static strings, and &str is always valid UTF-8).
+        // Safety: the trait is sealed; all in-crate implementations
+        // return static ASCII strings or &str (always valid UTF-8).
         unsafe { std::str::from_utf8_unchecked(self.as_header_bytes()) }
     }
 
@@ -30,6 +35,13 @@ pub trait HeaderName<'name>: Copy {
     fn known_index(self) -> Option<usize> {
         None
     }
+}
+
+mod private {
+    pub trait Sealed {}
+    impl Sealed for &str {}
+    impl Sealed for super::RequestHeader {}
+    impl Sealed for super::ResponseHeader {}
 }
 
 impl<'name> HeaderName<'name> for &'name str {
