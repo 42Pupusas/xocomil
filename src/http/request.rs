@@ -189,7 +189,11 @@ fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
 
 /// Find the first occurrence of `needle` in `buf`.
 #[inline]
-#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_ptr_alignment)]
+#[allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_ptr_alignment
+)]
 fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -233,7 +237,11 @@ fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
 
 /// Find the position of the next `\r\n` starting from `start`.
 #[inline]
-#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_ptr_alignment)]
+#[allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_ptr_alignment
+)]
 fn find_crlf(buf: &[u8], start: usize) -> Option<usize> {
     let len = buf.len();
     if len < 2 {

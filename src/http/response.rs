@@ -168,11 +168,7 @@ impl<'a, const MAX_HDRS: usize> Response<'a, MAX_HDRS> {
     /// # Errors
     ///
     /// Returns `io::Error` if writing or reading fails.
-    pub fn write_streaming(
-        self,
-        writer: &mut impl Write,
-        body: &mut impl Read,
-    ) -> io::Result<()> {
+    pub fn write_streaming(self, writer: &mut impl Write, body: &mut impl Read) -> io::Result<()> {
         self.write_headers_to(writer)?;
         io::copy(body, writer)?;
         Ok(())
@@ -248,10 +244,7 @@ mod tests {
 
     #[test]
     fn basic_404_response() {
-        let resp = render(
-            Response::new(StatusCode::NotFound),
-            "not found",
-        );
+        let resp = render(Response::new(StatusCode::NotFound), "not found");
         assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
         assert!(resp.ends_with("not found"));
     }
@@ -276,9 +269,12 @@ mod tests {
     fn multiple_headers() {
         let resp = render(
             Response::new(StatusCode::Ok)
-                .header("Content-Type", "text/html").unwrap()
-                .header("Cache-Control", "no-cache").unwrap()
-                .header("X-Custom", "value").unwrap(),
+                .header("Content-Type", "text/html")
+                .unwrap()
+                .header("Cache-Control", "no-cache")
+                .unwrap()
+                .header("X-Custom", "value")
+                .unwrap(),
             "",
         );
         assert!(resp.contains("Content-Type: text/html\r\n"));
@@ -290,9 +286,12 @@ mod tests {
     fn typed_response_headers() {
         let resp = render(
             Response::new(StatusCode::Ok)
-                .header(ResponseHeader::ContentType.as_str(), "text/html").unwrap()
-                .header(ResponseHeader::CacheControl.as_str(), "no-store").unwrap()
-                .header(ResponseHeader::Connection.as_str(), "close").unwrap(),
+                .header(ResponseHeader::ContentType.as_str(), "text/html")
+                .unwrap()
+                .header(ResponseHeader::CacheControl.as_str(), "no-store")
+                .unwrap()
+                .header(ResponseHeader::Connection.as_str(), "close")
+                .unwrap(),
             "",
         );
         assert!(resp.contains("Content-Type: text/html\r\n"));
@@ -324,7 +323,8 @@ mod tests {
     fn write_headers_only() {
         let mut out = Vec::new();
         Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", "text/plain").unwrap()
+            .header("Content-Type", "text/plain")
+            .unwrap()
             .write_headers_to(&mut out)
             .unwrap();
         let headers = String::from_utf8(out).unwrap();
@@ -337,7 +337,8 @@ mod tests {
     fn write_headers_then_manual_body() {
         let mut out = Vec::new();
         Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", "text/plain").unwrap()
+            .header("Content-Type", "text/plain")
+            .unwrap()
             .write_headers_to(&mut out)
             .unwrap();
         out.extend_from_slice(b"manual body");
@@ -357,7 +358,8 @@ mod tests {
         let mut out = Vec::new();
 
         Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", "application/octet-stream").unwrap()
+            .header("Content-Type", "application/octet-stream")
+            .unwrap()
             .write_streaming(&mut out, &mut reader)
             .unwrap();
 
@@ -387,8 +389,10 @@ mod tests {
     fn custom_small_response_capacity() {
         let mut out = Vec::new();
         Response::<2>::new(StatusCode::Ok)
-            .header("A", "1").unwrap()
-            .header("B", "2").unwrap()
+            .header("A", "1")
+            .unwrap()
+            .header("B", "2")
+            .unwrap()
             .write(&mut out, b"")
             .unwrap();
         let s = String::from_utf8(out).unwrap();
@@ -399,8 +403,10 @@ mod tests {
     #[test]
     fn exceeding_header_capacity_returns_error() {
         let result = Response::<2>::new(StatusCode::Ok)
-            .header("A", "1").unwrap()
-            .header("B", "2").unwrap()
+            .header("A", "1")
+            .unwrap()
+            .header("B", "2")
+            .unwrap()
             .header("C", "3");
         assert!(result.is_err());
     }
