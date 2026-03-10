@@ -15,11 +15,12 @@ pub enum RequestError {
     HeadersTooLarge,
     ConnectionClosed,
     NoRequestLine,
+    IncompleteHeaders,
     MalformedRequestLine,
     UnsupportedMethod,
     UnsupportedHttpVersion,
     TooManyHeaders,
-    InvalidPathEncoding,
+    InvalidEncoding,
     OffsetOverflow,
 }
 
@@ -30,11 +31,12 @@ impl fmt::Display for RequestError {
             Self::HeadersTooLarge => write!(f, "headers too large"),
             Self::ConnectionClosed => write!(f, "connection closed before headers complete"),
             Self::NoRequestLine => write!(f, "no request line"),
+            Self::IncompleteHeaders => write!(f, "headers not terminated by \\r\\n\\r\\n"),
             Self::MalformedRequestLine => write!(f, "malformed request line"),
             Self::UnsupportedMethod => write!(f, "unsupported method"),
             Self::UnsupportedHttpVersion => write!(f, "unsupported HTTP version"),
             Self::TooManyHeaders => write!(f, "too many headers"),
-            Self::InvalidPathEncoding => write!(f, "invalid path encoding"),
+            Self::InvalidEncoding => write!(f, "invalid UTF-8 in request"),
             Self::OffsetOverflow => write!(f, "header offset exceeds u16 range"),
         }
     }
@@ -87,14 +89,20 @@ impl<const MAX_HDRS: usize> std::fmt::Debug for Request<'_, MAX_HDRS> {
 }
 
 impl<'a, const MAX_HDRS: usize> Request<'a, MAX_HDRS> {
+    /// Returns the request path (e.g. `"/index.html"`).
+    ///
+    /// The entire buffer was validated as UTF-8 during parsing,
+    /// so this conversion is infallible.
     #[inline]
     #[must_use]
     pub fn path(&self) -> &'a str {
         let (s, e) = self.path_range;
-        // SAFETY: validated as UTF-8 during parsing in parse_headers
+        // Safety: parse_headers validates the entire input as UTF-8 before
+        // storing any offsets, so every sub-slice is guaranteed valid.
         unsafe { std::str::from_utf8_unchecked(&self.raw[s as usize..e as usize]) }
     }
 
+    /// Look up a header value by name (case-insensitive).
     #[inline]
     #[allow(clippy::needless_pass_by_value)]
     pub fn header(&self, name: impl HeaderName) -> Option<&'a str> {
@@ -103,7 +111,7 @@ impl<'a, const MAX_HDRS: usize> Request<'a, MAX_HDRS> {
             let (ns, ne, vs, ve) = self.headers[i];
             let hdr_name = &self.raw[ns as usize..ne as usize];
             if hdr_name.eq_ignore_ascii_case(name_bytes) {
-                // SAFETY: validated as UTF-8 during parsing in parse_headers
+                // Safety: parse_headers validates the entire input as UTF-8.
                 return Some(unsafe {
                     std::str::from_utf8_unchecked(&self.raw[vs as usize..ve as usize])
                 });
@@ -130,15 +138,16 @@ impl<'a, const MAX_HDRS: usize> Request<'a, MAX_HDRS> {
 ///
 /// Returns `RequestError` if the reader closes prematurely, headers exceed
 /// `BUF_SIZE`, or the request is malformed.
-pub fn read_request<
-    'a,
-    const BUF_SIZE: usize,
-    const MAX_HDRS: usize,
->(
+pub fn read_request<'a, const BUF_SIZE: usize, const MAX_HDRS: usize>(
     reader: &mut impl Read,
     buf: &'a mut [u8; BUF_SIZE],
 ) -> Result<Request<'a, MAX_HDRS>, RequestError> {
-    const { assert!(BUF_SIZE <= u16::MAX as usize, "buffer size must fit in u16 offsets") }
+    const {
+        assert!(
+            BUF_SIZE <= u16::MAX as usize,
+            "buffer size must fit in u16 offsets"
+        );
+    }
 
     let mut filled = 0;
 
@@ -163,15 +172,126 @@ pub fn read_request<
 }
 
 fn find_header_end(buf: &[u8], start: usize) -> Option<usize> {
-    if buf.len() < 4 {
+    let len = buf.len();
+    if len < 4 {
         return None;
     }
-    for i in start..buf.len().saturating_sub(3) {
-        if &buf[i..i + 4] == b"\r\n\r\n" {
+    let end = len - 3;
+    let mut i = start;
+    while i < end {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'\r' && buf[i + 3] == b'\n' {
             return Some(i + 4);
         }
+        i += 1;
     }
     None
+}
+
+/// Find the first occurrence of `needle` in `buf`.
+#[inline]
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_ptr_alignment)]
+fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        };
+        let len = buf.len();
+        // Safety: SSE2 is guaranteed on all x86-64 processors.
+        // All loads stay within `buf[i..i+16]` where `i + 16 <= len`.
+        // `_mm_loadu_si128` performs an unaligned load, so the cast is safe.
+        unsafe {
+            let nv = _mm_set1_epi8(needle as i8);
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
+                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, nv)) as u32;
+                if mask != 0 {
+                    return Some(i + mask.trailing_zeros() as usize);
+                }
+                i += 16;
+            }
+
+            // Scalar tail
+            while i < len {
+                if *buf.get_unchecked(i) == needle {
+                    return Some(i);
+                }
+                i += 1;
+            }
+
+            None
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        buf.iter().position(|&b| b == needle)
+    }
+}
+
+/// Find the position of the next `\r\n` starting from `start`.
+#[inline]
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_ptr_alignment)]
+fn find_crlf(buf: &[u8], start: usize) -> Option<usize> {
+    let len = buf.len();
+    if len < 2 {
+        return None;
+    }
+    let end = len - 1;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        };
+        // Safety: SSE2 is guaranteed on all x86-64 processors.
+        // All loads stay within `buf[i..i+16]` where `i + 16 <= len`.
+        // `_mm_loadu_si128` performs an unaligned load, so the cast is safe.
+        unsafe {
+            let cr = _mm_set1_epi8(b'\r' as i8);
+            let mut i = start;
+
+            while i + 16 <= len {
+                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
+                let mut mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, cr)) as u32;
+
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    let pos = i + bit;
+                    if pos < end && *buf.get_unchecked(pos + 1) == b'\n' {
+                        return Some(pos);
+                    }
+                    mask &= mask - 1;
+                }
+
+                i += 16;
+            }
+
+            // Scalar tail for remaining < 16 bytes.
+            while i < end {
+                if *buf.get_unchecked(i) == b'\r' && *buf.get_unchecked(i + 1) == b'\n' {
+                    return Some(i);
+                }
+                i += 1;
+            }
+
+            None
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut i = start;
+        while i < end {
+            if buf[i] == b'\r' && buf[i + 1] == b'\n' {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
 }
 
 #[inline]
@@ -181,35 +301,37 @@ fn off(n: usize) -> Result<u16, RequestError> {
 
 /// Parse raw HTTP header bytes into a `Request`.
 ///
-/// The const generic `MAX_HDRS` controls header capacity.
-/// Defaults to [`DEFAULT_MAX_HEADERS`] (32).
+/// The input **must** contain the `\r\n\r\n` header terminator and be valid
+/// UTF-8. The const generic `MAX_HDRS` controls header capacity
+/// (default [`DEFAULT_MAX_HEADERS`], 32).
 ///
 /// # Errors
 ///
-/// Returns `RequestError` if the request line is missing or malformed,
-/// the method is not GET, or the path is not valid UTF-8.
+/// Returns `RequestError` if the request is malformed, the method is not
+/// GET, the bytes are not valid UTF-8, or the `\r\n\r\n` terminator is
+/// missing.
 pub fn parse_headers<const MAX_HDRS: usize>(
     header_bytes: &[u8],
 ) -> Result<Request<'_, MAX_HDRS>, RequestError> {
-    let line_end = header_bytes
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .ok_or(RequestError::NoRequestLine)?;
+    const { assert!(MAX_HDRS <= u16::MAX as usize, "MAX_HDRS must fit in u16") }
+
+    if header_bytes.len() > u16::MAX as usize {
+        return Err(RequestError::OffsetOverflow);
+    }
+
+    // Single UTF-8 validation pass — every sub-slice is then guaranteed valid.
+    std::str::from_utf8(header_bytes).map_err(|_| RequestError::InvalidEncoding)?;
+
+    let line_end = find_crlf(header_bytes, 0).ok_or(RequestError::NoRequestLine)?;
 
     let request_line = &header_bytes[..line_end];
 
-    let first_space = request_line
-        .iter()
-        .position(|&b| b == b' ')
-        .ok_or(RequestError::MalformedRequestLine)?;
+    let first_space = find_byte(request_line, b' ').ok_or(RequestError::MalformedRequestLine)?;
 
     let method_bytes = &request_line[..first_space];
     let rest = &request_line[first_space + 1..];
 
-    let second_space = rest
-        .iter()
-        .position(|&b| b == b' ')
-        .ok_or(RequestError::MalformedRequestLine)?;
+    let second_space = find_byte(rest, b' ').ok_or(RequestError::MalformedRequestLine)?;
 
     // Only accept GET requests
     if method_bytes != b"GET" {
@@ -225,31 +347,32 @@ pub fn parse_headers<const MAX_HDRS: usize>(
     let path_start = first_space + 1;
     let path_end = path_start + second_space;
 
-    std::str::from_utf8(&header_bytes[path_start..path_end])
-        .map_err(|_| RequestError::InvalidPathEncoding)?;
-
     let mut headers = [(0u16, 0u16, 0u16, 0u16); MAX_HDRS];
     let mut header_count: u16 = 0;
     let mut pos = line_end + 2;
+    let mut found_end = false;
 
     while pos < header_bytes.len() {
         let remaining = &header_bytes[pos..];
-        let hdr_end = remaining
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .unwrap_or(remaining.len());
+
+        let Some(hdr_end) = find_crlf(remaining, 0) else {
+            break; // no \r\n → incomplete
+        };
 
         if hdr_end == 0 {
+            // Empty line (\r\n\r\n) marks the end of headers.
+            found_end = true;
             break;
         }
 
         let line = &remaining[..hdr_end];
-        if let Some(colon) = line.iter().position(|&b| b == b':') {
+        if let Some(colon) = find_byte(line, b':') {
             let name_start = pos;
             let name_end = pos + colon;
             let value_raw_start = pos + colon + 1;
             let value_end = pos + hdr_end;
 
+            // Trim leading OWS
             let ws_skip = header_bytes[value_raw_start..value_end]
                 .iter()
                 .position(|&b| b != b' ' && b != b'\t')
@@ -263,22 +386,23 @@ pub fn parse_headers<const MAX_HDRS: usize>(
                     .rposition(|&b| b != b' ' && b != b'\t')
                     .map_or(0, |p| p + 1);
 
-            if std::str::from_utf8(&header_bytes[name_start..name_end]).is_ok()
-                && std::str::from_utf8(&header_bytes[value_start..value_end]).is_ok()
-            {
-                if header_count as usize >= MAX_HDRS {
-                    return Err(RequestError::TooManyHeaders);
-                }
-                let ns = off(name_start)?;
-                let ne = off(name_end)?;
-                let vs = off(value_start)?;
-                let ve = off(value_end)?;
-                headers[header_count as usize] = (ns, ne, vs, ve);
-                header_count += 1;
+            if header_count as usize >= MAX_HDRS {
+                return Err(RequestError::TooManyHeaders);
             }
+            headers[header_count as usize] = (
+                off(name_start)?,
+                off(name_end)?,
+                off(value_start)?,
+                off(value_end)?,
+            );
+            header_count += 1;
         }
 
         pos += hdr_end + 2;
+    }
+
+    if !found_end {
+        return Err(RequestError::IncompleteHeaders);
     }
 
     Ok(Request {
@@ -390,10 +514,7 @@ mod tests {
     fn header_value_with_colon() {
         let raw = b"GET / HTTP/1.1\r\nX-Url: http://example.com:8080/path\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(
-            req.header("X-Url"),
-            Some("http://example.com:8080/path")
-        );
+        assert_eq!(req.header("X-Url"), Some("http://example.com:8080/path"));
     }
 
     #[test]
@@ -449,7 +570,14 @@ mod tests {
 
     #[test]
     fn rejects_non_get() {
-        for method in [b"POST" as &[u8], b"PUT", b"DELETE", b"PATCH", b"HEAD", b"OPTIONS"] {
+        for method in [
+            b"POST" as &[u8],
+            b"PUT",
+            b"DELETE",
+            b"PATCH",
+            b"HEAD",
+            b"OPTIONS",
+        ] {
             let raw = [method, b" /path HTTP/1.1\r\n\r\n"].concat();
             let err = parse_headers::<DEFAULT_MAX_HEADERS>(&raw).unwrap_err();
             assert!(matches!(err, RequestError::UnsupportedMethod));
@@ -502,12 +630,28 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_utf8_path() {
+    fn rejects_invalid_utf8_anywhere() {
+        // Invalid UTF-8 in path
         let mut raw = b"GET /".to_vec();
-        raw.extend_from_slice(&[0xFF, 0xFE]); // invalid UTF-8
+        raw.extend_from_slice(&[0xFF, 0xFE]);
         raw.extend_from_slice(b" HTTP/1.1\r\n\r\n");
         let err = parse_headers::<DEFAULT_MAX_HEADERS>(&raw).unwrap_err();
-        assert!(matches!(err, RequestError::InvalidPathEncoding));
+        assert!(matches!(err, RequestError::InvalidEncoding));
+
+        // Invalid UTF-8 in header value
+        let mut raw = b"GET / HTTP/1.1\r\nX-Bad: ".to_vec();
+        raw.extend_from_slice(&[0xFF, 0xFE]);
+        raw.extend_from_slice(b"\r\n\r\n");
+        let err = parse_headers::<DEFAULT_MAX_HEADERS>(&raw).unwrap_err();
+        assert!(matches!(err, RequestError::InvalidEncoding));
+    }
+
+    #[test]
+    fn rejects_incomplete_headers() {
+        // No \r\n\r\n terminator
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n";
+        let err = parse_headers::<DEFAULT_MAX_HEADERS>(raw).unwrap_err();
+        assert!(matches!(err, RequestError::IncompleteHeaders));
     }
 
     // -----------------------------------------------------------------------
@@ -561,11 +705,9 @@ mod tests {
     fn read_request_connection_closed() {
         let mut cursor = std::io::Cursor::new(b"" as &[u8]);
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
-        let err = read_request::<DEFAULT_MAX_HEADER_SIZE, DEFAULT_MAX_HEADERS>(
-            &mut cursor,
-            &mut buf,
-        )
-        .unwrap_err();
+        let err =
+            read_request::<DEFAULT_MAX_HEADER_SIZE, DEFAULT_MAX_HEADERS>(&mut cursor, &mut buf)
+                .unwrap_err();
         assert!(matches!(err, RequestError::ConnectionClosed));
     }
 
@@ -585,15 +727,40 @@ mod tests {
 
     #[test]
     fn error_display_messages() {
-        assert_eq!(RequestError::HeadersTooLarge.to_string(), "headers too large");
-        assert_eq!(RequestError::ConnectionClosed.to_string(), "connection closed before headers complete");
+        assert_eq!(
+            RequestError::HeadersTooLarge.to_string(),
+            "headers too large"
+        );
+        assert_eq!(
+            RequestError::ConnectionClosed.to_string(),
+            "connection closed before headers complete"
+        );
         assert_eq!(RequestError::NoRequestLine.to_string(), "no request line");
-        assert_eq!(RequestError::MalformedRequestLine.to_string(), "malformed request line");
-        assert_eq!(RequestError::UnsupportedMethod.to_string(), "unsupported method");
-        assert_eq!(RequestError::UnsupportedHttpVersion.to_string(), "unsupported HTTP version");
+        assert_eq!(
+            RequestError::IncompleteHeaders.to_string(),
+            "headers not terminated by \\r\\n\\r\\n"
+        );
+        assert_eq!(
+            RequestError::MalformedRequestLine.to_string(),
+            "malformed request line"
+        );
+        assert_eq!(
+            RequestError::UnsupportedMethod.to_string(),
+            "unsupported method"
+        );
+        assert_eq!(
+            RequestError::UnsupportedHttpVersion.to_string(),
+            "unsupported HTTP version"
+        );
         assert_eq!(RequestError::TooManyHeaders.to_string(), "too many headers");
-        assert_eq!(RequestError::InvalidPathEncoding.to_string(), "invalid path encoding");
-        assert_eq!(RequestError::OffsetOverflow.to_string(), "header offset exceeds u16 range");
+        assert_eq!(
+            RequestError::InvalidEncoding.to_string(),
+            "invalid UTF-8 in request"
+        );
+        assert_eq!(
+            RequestError::OffsetOverflow.to_string(),
+            "header offset exceeds u16 range"
+        );
     }
 
     #[test]

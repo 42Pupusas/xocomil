@@ -33,7 +33,7 @@ const MAX_HEAD_SIZE: usize = 2048;
 ///
 /// let mut output = Vec::new();
 /// Response::<16>::new(StatusCode::Ok)
-///     .header(ResponseHeader::ContentType.as_str(), "text/html")
+///     .header(ResponseHeader::ContentType.as_str(), "text/html").unwrap()
 ///     .write(&mut output, b"<h1>Hello</h1>")
 ///     .unwrap();
 /// ```
@@ -49,8 +49,8 @@ const MAX_HEAD_SIZE: usize = 2048;
 /// let mut output = Vec::new();
 ///
 /// Response::<16>::new(StatusCode::Ok)
-///     .header(ResponseHeader::ContentType.as_str(), "application/octet-stream")
-///     .header(ResponseHeader::ContentLength.as_str(), "18")
+///     .header(ResponseHeader::ContentType.as_str(), "application/octet-stream").unwrap()
+///     .header(ResponseHeader::ContentLength.as_str(), "18").unwrap()
 ///     .write_streaming(&mut output, &mut reader)
 ///     .unwrap();
 /// ```
@@ -64,7 +64,7 @@ const MAX_HEAD_SIZE: usize = 2048;
 ///
 /// let mut output = Vec::new();
 /// Response::<16>::new(StatusCode::Ok)
-///     .header(ResponseHeader::ContentType.as_str(), "text/plain")
+///     .header(ResponseHeader::ContentType.as_str(), "text/plain").unwrap()
 ///     .write_headers_to(&mut output)
 ///     .unwrap();
 ///
@@ -93,17 +93,19 @@ impl<'a, const MAX_HDRS: usize> Response<'a, MAX_HDRS> {
     /// Use `ResponseHeader::ContentType.as_str()` for type-safe header
     /// names, or pass a raw `&str`.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the number of headers exceeds `MAX_HDRS`.
-    pub fn header(mut self, name: &'a str, value: &'a str) -> Self {
-        assert!(
-            self.header_count < MAX_HDRS,
-            "response header capacity ({MAX_HDRS}) exceeded"
-        );
+    /// Returns `io::Error` if the number of headers exceeds `MAX_HDRS`.
+    pub fn header(mut self, name: &'a str, value: &'a str) -> io::Result<Self> {
+        if self.header_count >= MAX_HDRS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "response header capacity exceeded",
+            ));
+        }
         self.headers[self.header_count] = (name, value);
         self.header_count += 1;
-        self
+        Ok(self)
     }
 
     /// Write only the status line and headers to the writer.
@@ -120,32 +122,31 @@ impl<'a, const MAX_HDRS: usize> Response<'a, MAX_HDRS> {
         let mut hdr_buf = [0u8; MAX_HEAD_SIZE];
         let mut pos = 0;
 
-        // Status line
-        pos += write_to_buf(
-            &mut hdr_buf[pos..],
-            format_args!(
-                "HTTP/1.1 {} {}\r\n",
-                self.status.code(),
-                self.status.reason()
-            ),
-        )?;
+        // Status line: "HTTP/1.1 {code} {reason}\r\n"
+        pos = push(b"HTTP/1.1 ", &mut hdr_buf, pos)?;
+        pos = push_u16(self.status.code(), &mut hdr_buf, pos)?;
+        pos = push(b" ", &mut hdr_buf, pos)?;
+        pos = push(self.status.reason().as_bytes(), &mut hdr_buf, pos)?;
+        pos = push(b"\r\n", &mut hdr_buf, pos)?;
 
         // Headers
         for i in 0..self.header_count {
             let (name, value) = self.headers[i];
-            pos += write_to_buf(
-                &mut hdr_buf[pos..],
-                format_args!("{name}: {value}\r\n"),
-            )?;
+            pos = push(name.as_bytes(), &mut hdr_buf, pos)?;
+            pos = push(b": ", &mut hdr_buf, pos)?;
+            pos = push(value.as_bytes(), &mut hdr_buf, pos)?;
+            pos = push(b"\r\n", &mut hdr_buf, pos)?;
         }
 
         // End of headers
-        pos += write_to_buf(&mut hdr_buf[pos..], format_args!("\r\n"))?;
+        pos = push(b"\r\n", &mut hdr_buf, pos)?;
 
         writer.write_all(&hdr_buf[..pos])
     }
 
     /// Write the full response (headers + in-memory body).
+    ///
+    /// Does **not** flush the writer — the caller controls flushing.
     ///
     /// # Errors
     ///
@@ -155,13 +156,14 @@ impl<'a, const MAX_HDRS: usize> Response<'a, MAX_HDRS> {
         if !body.is_empty() {
             writer.write_all(body)?;
         }
-        writer.flush()
+        Ok(())
     }
 
     /// Write headers, then stream the body from a reader.
     ///
     /// The caller must set `Content-Length` (or use chunked encoding)
     /// before calling this — the response doesn't infer it from the reader.
+    /// Does **not** flush — the caller controls flushing.
     ///
     /// # Errors
     ///
@@ -173,17 +175,41 @@ impl<'a, const MAX_HDRS: usize> Response<'a, MAX_HDRS> {
     ) -> io::Result<()> {
         self.write_headers_to(writer)?;
         io::copy(body, writer)?;
-        writer.flush()
+        Ok(())
     }
 }
 
-/// Write formatted args into a byte slice, returning bytes written.
-fn write_to_buf(buf: &mut [u8], args: std::fmt::Arguments<'_>) -> io::Result<usize> {
-    let mut cursor = io::Cursor::new(buf);
-    write!(cursor, "{args}")?;
-    // Cursor position can't exceed the slice length, which fits in usize.
-    #[allow(clippy::cast_possible_truncation)]
-    Ok(cursor.position() as usize)
+/// Copy `src` into `buf` at `pos`, returning the new position.
+#[inline]
+fn push(src: &[u8], buf: &mut [u8], pos: usize) -> io::Result<usize> {
+    let end = pos + src.len();
+    if end > buf.len() {
+        return Err(io::Error::other("response head exceeds stack buffer"));
+    }
+    buf[pos..end].copy_from_slice(src);
+    Ok(end)
+}
+
+/// Write a `u16` as 1–5 ASCII decimal digits into `buf` at `pos`.
+#[inline]
+fn push_u16(n: u16, buf: &mut [u8], pos: usize) -> io::Result<usize> {
+    // HTTP status codes are always 3 digits, but keep this general.
+    let mut tmp = [0u8; 5];
+    let mut v = n;
+    let len = if v == 0 {
+        tmp[0] = b'0';
+        1
+    } else {
+        let mut l = 0;
+        while v > 0 {
+            tmp[l] = b'0' + (v % 10) as u8;
+            v /= 10;
+            l += 1;
+        }
+        tmp[..l].reverse();
+        l
+    };
+    push(&tmp[..len], buf, pos)
 }
 
 #[cfg(test)]
@@ -211,7 +237,8 @@ mod tests {
     fn basic_200_response() {
         let resp = render(
             Response::new(StatusCode::Ok)
-                .header("Content-Type", "text/plain"),
+                .header("Content-Type", "text/plain")
+                .unwrap(),
             "hello",
         );
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -249,9 +276,9 @@ mod tests {
     fn multiple_headers() {
         let resp = render(
             Response::new(StatusCode::Ok)
-                .header("Content-Type", "text/html")
-                .header("Cache-Control", "no-cache")
-                .header("X-Custom", "value"),
+                .header("Content-Type", "text/html").unwrap()
+                .header("Cache-Control", "no-cache").unwrap()
+                .header("X-Custom", "value").unwrap(),
             "",
         );
         assert!(resp.contains("Content-Type: text/html\r\n"));
@@ -263,9 +290,9 @@ mod tests {
     fn typed_response_headers() {
         let resp = render(
             Response::new(StatusCode::Ok)
-                .header(ResponseHeader::ContentType.as_str(), "text/html")
-                .header(ResponseHeader::CacheControl.as_str(), "no-store")
-                .header(ResponseHeader::Connection.as_str(), "close"),
+                .header(ResponseHeader::ContentType.as_str(), "text/html").unwrap()
+                .header(ResponseHeader::CacheControl.as_str(), "no-store").unwrap()
+                .header(ResponseHeader::Connection.as_str(), "close").unwrap(),
             "",
         );
         assert!(resp.contains("Content-Type: text/html\r\n"));
@@ -297,7 +324,7 @@ mod tests {
     fn write_headers_only() {
         let mut out = Vec::new();
         Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", "text/plain")
+            .header("Content-Type", "text/plain").unwrap()
             .write_headers_to(&mut out)
             .unwrap();
         let headers = String::from_utf8(out).unwrap();
@@ -310,7 +337,7 @@ mod tests {
     fn write_headers_then_manual_body() {
         let mut out = Vec::new();
         Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", "text/plain")
+            .header("Content-Type", "text/plain").unwrap()
             .write_headers_to(&mut out)
             .unwrap();
         out.extend_from_slice(b"manual body");
@@ -330,7 +357,7 @@ mod tests {
         let mut out = Vec::new();
 
         Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", "application/octet-stream")
+            .header("Content-Type", "application/octet-stream").unwrap()
             .write_streaming(&mut out, &mut reader)
             .unwrap();
 
@@ -360,8 +387,8 @@ mod tests {
     fn custom_small_response_capacity() {
         let mut out = Vec::new();
         Response::<2>::new(StatusCode::Ok)
-            .header("A", "1")
-            .header("B", "2")
+            .header("A", "1").unwrap()
+            .header("B", "2").unwrap()
             .write(&mut out, b"")
             .unwrap();
         let s = String::from_utf8(out).unwrap();
@@ -370,11 +397,11 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "response header capacity (2) exceeded")]
-    fn exceeding_header_capacity_panics() {
-        let _: Response<'_, 2> = Response::new(StatusCode::Ok)
-            .header("A", "1")
-            .header("B", "2")
-            .header("C", "3"); // should panic
+    fn exceeding_header_capacity_returns_error() {
+        let result = Response::<2>::new(StatusCode::Ok)
+            .header("A", "1").unwrap()
+            .header("B", "2").unwrap()
+            .header("C", "3");
+        assert!(result.is_err());
     }
 }

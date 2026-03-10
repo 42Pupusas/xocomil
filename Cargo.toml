@@ -21,3 +21,6 @@ harness = false
 [[bench]]
 name = "vs_industry"
 harness = false
+
+[profile.bench]
+debug = true

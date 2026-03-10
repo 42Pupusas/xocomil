@@ -33,7 +33,7 @@
 //!
 //! let mut output = Vec::new();
 //! Response::<16>::new(StatusCode::Ok)
-//!     .header("Content-Type", "text/plain")
+//!     .header("Content-Type", "text/plain").unwrap()
 //!     .write(&mut output, b"hello")
 //!     .unwrap();
 //!
