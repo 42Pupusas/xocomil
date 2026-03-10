@@ -18,10 +18,10 @@ pub enum RequestError {
     NoRequestLine,
     IncompleteHeaders,
     MalformedRequestLine,
+    MalformedHeader,
     UnsupportedMethod,
     UnsupportedHttpVersion,
     TooManyHeaders,
-    InvalidEncoding,
 }
 
 impl fmt::Display for RequestError {
@@ -33,10 +33,10 @@ impl fmt::Display for RequestError {
             Self::NoRequestLine => write!(f, "no request line"),
             Self::IncompleteHeaders => write!(f, "headers not terminated by \\r\\n\\r\\n"),
             Self::MalformedRequestLine => write!(f, "malformed request line"),
+            Self::MalformedHeader => write!(f, "malformed header line"),
             Self::UnsupportedMethod => write!(f, "unsupported method"),
             Self::UnsupportedHttpVersion => write!(f, "unsupported HTTP version"),
             Self::TooManyHeaders => write!(f, "too many headers"),
-            Self::InvalidEncoding => write!(f, "invalid UTF-8 in request"),
         }
     }
 }
@@ -63,6 +63,35 @@ impl From<RequestError> for io::Error {
             other => Self::new(io::ErrorKind::InvalidData, other),
         }
     }
+}
+
+/// Lookup table for valid HTTP token characters (RFC 7230 §3.2.6).
+/// Index by byte value; `true` means the byte is a valid `tchar`.
+///
+/// ```text
+/// tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+"
+///       / "-" / "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+/// ```
+#[allow(clippy::cast_possible_truncation)]
+static TCHAR: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0u16;
+    while i < 256 {
+        t[i as usize] = matches!(
+            i as u8,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
+                | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+                | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+        );
+        i += 1;
+    }
+    t
+};
+
+/// Check if a byte is a valid HTTP token character.
+#[inline]
+const fn is_tchar(b: u8) -> bool {
+    TCHAR[b as usize]
 }
 
 /// Parsed HTTP/1.1 request (headers only — body is NOT consumed).
@@ -247,30 +276,40 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             }
 
             let line = &remaining[..hdr_end];
-            if let Some(colon) = line.find_byte(b':') {
-                let name = &remaining[..colon];
-                let value_raw = &remaining[colon + 1..hdr_end];
+            let colon = line
+                .find_byte(b':')
+                .ok_or(RequestError::MalformedHeader)?;
 
-                // Trim leading OWS
-                let value_start = value_raw
-                    .iter()
-                    .position(|&b| b != b' ' && b != b'\t')
-                    .unwrap_or(value_raw.len());
-
-                // Trim trailing OWS (RFC 7230 §3.2.6)
-                let value_end = value_raw[value_start..]
-                    .iter()
-                    .rposition(|&b| b != b' ' && b != b'\t')
-                    .map_or(value_start, |p| value_start + p + 1);
-
-                let value = &value_raw[value_start..value_end];
-
-                if header_count >= MAX_HDRS {
-                    return Err(RequestError::TooManyHeaders);
-                }
-                headers[header_count] = Header::new(name, value);
-                header_count += 1;
+            let name = &remaining[..colon];
+            if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+                return Err(RequestError::MalformedHeader);
             }
+
+            let value_raw = &remaining[colon + 1..hdr_end];
+
+            // Trim leading OWS
+            let value_start = value_raw
+                .iter()
+                .position(|&b| b != b' ' && b != b'\t')
+                .unwrap_or(value_raw.len());
+
+            // Trim trailing OWS (RFC 7230 §3.2.6)
+            let value_end = value_raw[value_start..]
+                .iter()
+                .rposition(|&b| b != b' ' && b != b'\t')
+                .map_or(value_start, |p| value_start + p + 1);
+
+            let value = &value_raw[value_start..value_end];
+
+            if value.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
+                return Err(RequestError::MalformedHeader);
+            }
+
+            if header_count >= MAX_HDRS {
+                return Err(RequestError::TooManyHeaders);
+            }
+            headers[header_count] = Header::new(name, value);
+            header_count += 1;
 
             pos += hdr_end + 2;
         }
@@ -597,6 +636,52 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Header validation (RFC 7230)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rejects_header_without_colon() {
+        let raw = b"GET / HTTP/1.1\r\nNoColonHere\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MalformedHeader));
+    }
+
+    #[test]
+    fn rejects_header_name_with_space() {
+        let raw = b"GET / HTTP/1.1\r\nBad Name: value\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MalformedHeader));
+    }
+
+    #[test]
+    fn rejects_empty_header_name() {
+        let raw = b"GET / HTTP/1.1\r\n: value\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MalformedHeader));
+    }
+
+    #[test]
+    fn rejects_header_name_with_control_char() {
+        let raw = b"GET / HTTP/1.1\r\nBad\x01Name: value\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MalformedHeader));
+    }
+
+    #[test]
+    fn rejects_header_value_with_nul() {
+        let raw = b"GET / HTTP/1.1\r\nHost: bad\x00value\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MalformedHeader));
+    }
+
+    #[test]
+    fn accepts_valid_tchar_header_names() {
+        let raw = b"GET / HTTP/1.1\r\nX-My_Header.v2: ok\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.header("X-My_Header.v2"), Some(&b"ok"[..]));
+    }
+
+    // -----------------------------------------------------------------------
     // Const generic MAX_HDRS
     // -----------------------------------------------------------------------
 
@@ -693,8 +778,8 @@ mod tests {
         );
         assert_eq!(RequestError::TooManyHeaders.to_string(), "too many headers");
         assert_eq!(
-            RequestError::InvalidEncoding.to_string(),
-            "invalid UTF-8 in request"
+            RequestError::MalformedHeader.to_string(),
+            "malformed header line"
         );
     }
 

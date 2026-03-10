@@ -4,7 +4,7 @@
 ///
 /// On x86-64 targets, searches use SSE2 intrinsics (guaranteed available
 /// on all x86-64 processors). Other architectures get a scalar fallback.
-pub(crate) trait ByteSearch {
+pub trait ByteSearch {
     /// Find the first occurrence of `needle`.
     fn find_byte(&self, needle: u8) -> Option<usize>;
 

@@ -36,12 +36,6 @@ impl<'name> HeaderName<'name> for &'name str {
     }
 }
 
-impl<'name> HeaderName<'name> for &'name [u8] {
-    #[inline]
-    fn as_header_bytes(self) -> &'name [u8] {
-        self
-    }
-}
 
 impl<'name> HeaderName<'name> for RequestHeader {
     #[inline]
