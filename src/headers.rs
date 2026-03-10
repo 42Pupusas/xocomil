@@ -84,7 +84,7 @@ impl<'name> HeaderName<'name> for ResponseHeader {
 /// This is the zero-copy representation used by both [`crate::request::Request`]
 /// and [`crate::response::Response`]. Both fields borrow from the
 /// underlying buffer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct Header<'a> {
     name: &'a [u8],
     value: &'a [u8],

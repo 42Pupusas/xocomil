@@ -128,31 +128,34 @@ fn scan_header_line_scalar(
     Err(RequestError::MalformedHeader)
 }
 
-/// Fused single-pass header line scanner. Finds both the colon (`:`) and
-/// the `\r\n` terminator while validating:
-///   - Header name bytes (before colon) are valid TCHAR
-///   - Header value bytes (after colon) contain no NUL, bare CR, or bare LF
-///   - The colon is not at position 0 (empty header name)
-///
-/// This replaces the previous two-pass approach (`find_crlf_validated` then
-/// `find_colon_validated`) — eliminating ~13% of parse time by avoiding
-/// re-scanning the header name bytes.
-#[inline]
+// ---------------------------------------------------------------------------
+// Architecture-specific scan_header_line implementations
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
 #[allow(
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_ptr_alignment
 )]
-fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{
-            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-            _mm_setzero_si128,
-        };
+mod scan_sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_setzero_si128,
+    };
+
+    use super::{HeaderLineSpan, RequestError, scan_header_line_scalar};
+    use crate::ascii::HttpChar;
+    use crate::validate::TCHAR;
+
+    /// SSE2 fused header line scanner. Uses `movemask` bitmasks to locate
+    /// the colon and `\r\n` while validating name/value bytes in one pass.
+    ///
+    /// Safety: SSE2 is guaranteed on all x86-64 processors.
+    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
+    #[inline]
+    pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
         let len = buf.len();
-        // Safety: SSE2 is guaranteed on all x86-64 processors.
-        // All loads stay within `buf[i..i+16]` where `i + 16 <= len`.
         unsafe {
             let v_cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
             let v_lf = _mm_set1_epi8(HttpChar::LineFeed.as_i8());
@@ -168,22 +171,16 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                 let nul_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_nul)) as u32;
 
                 if colon_pos.is_none() {
-                    // Still in header name — find colon + validate TCHAR
                     let colon_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_colon)) as u32;
 
                     if colon_mask != 0 {
                         let colon_bit = colon_mask.trailing_zeros() as usize;
                         let cpos = i + colon_bit;
 
-                        // cpos is relative to the start of `buf`, which is
-                        // already the sub-slice for this header line. So
-                        // cpos == 0 means the colon is the very first byte,
-                        // i.e. empty header name — reject per RFC 7230.
                         if cpos == 0 {
                             return Err(RequestError::MalformedHeader);
                         }
 
-                        // Validate TCHAR for name bytes in this chunk before the colon
                         for j in i..cpos {
                             if !TCHAR[*buf.get_unchecked(j) as usize] {
                                 return Err(RequestError::MalformedHeader);
@@ -192,13 +189,10 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
 
                         colon_pos = Some(cpos);
 
-                        // Now check for CR in the value portion (after colon) of this chunk
                         if cr_mask != 0 {
                             let cr_bit = cr_mask.trailing_zeros() as usize;
                             if cr_bit > colon_bit {
                                 let pos = i + cr_bit;
-                                // Validate no NUL/LF between colon and CR.
-                                // cr_bit and colon_bit are always 0..15 from a 16-bit movemask.
                                 let before_cr = (1u32 << cr_bit) - 1;
                                 let after_colon = !((1u32 << (colon_bit + 1)) - 1);
                                 let value_mask = before_cr & after_colon;
@@ -215,11 +209,9 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                                 }
                                 return Err(RequestError::MalformedHeader);
                             }
-                            // CR before colon — must be validated as TCHAR (which it isn't)
                             return Err(RequestError::MalformedHeader);
                         }
 
-                        // Check no NUL/LF in value portion of this chunk
                         let after_colon = !((1u32 << (colon_bit + 1)) - 1);
                         if ((nul_mask | lf_mask) & after_colon) != 0 {
                             return Err(RequestError::MalformedHeader);
@@ -229,18 +221,15 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                         continue;
                     }
 
-                    // No colon in this chunk — must all be valid TCHAR, no CR/LF/NUL allowed
                     if (cr_mask | lf_mask | nul_mask) != 0 {
                         return Err(RequestError::MalformedHeader);
                     }
-                    // Validate TCHAR for all 16 bytes
                     for j in i..i + 16 {
                         if !TCHAR[*buf.get_unchecked(j) as usize] {
                             return Err(RequestError::MalformedHeader);
                         }
                     }
                 } else {
-                    // Already found colon — just scanning value for CR/NUL/LF
                     if cr_mask != 0 {
                         let cr_bit = cr_mask.trailing_zeros();
                         let pos = i + cr_bit as usize;
@@ -267,16 +256,221 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                 i += 16;
             }
 
-            // Scalar tail for remaining < 16 bytes
             scan_header_line_scalar(buf, i, colon_pos)
         }
     }
+}
 
-    // wasm32 simd128 has u8x16_bitmask (equivalent to _mm_movemask_epi8),
-    // so a wasm SIMD port would mirror the SSE2 path above. NEON lacks a
-    // movemask equivalent, making the bitmask manipulation impractical —
-    // the scalar path handles it well.
-    #[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+mod scan_neon {
+    use std::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
+
+    use super::{HeaderLineSpan, RequestError, scan_header_line_scalar};
+    use crate::ascii::HttpChar;
+    use crate::validate::TCHAR;
+
+    /// NEON fused header line scanner. Uses `vmaxvq_u8` to detect whether
+    /// interesting bytes (CR, LF, NUL, colon) exist in each 16-byte chunk,
+    /// then falls back to `scan_header_line_scalar` for the exact positions.
+    /// This avoids the NEON movemask gap while still skipping clean chunks
+    /// at SIMD speed.
+    ///
+    /// Safety: NEON is guaranteed on all aarch64 processors.
+    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
+        let len = buf.len();
+        unsafe {
+            let v_cr = vdupq_n_u8(HttpChar::CarriageReturn.as_u8());
+            let v_lf = vdupq_n_u8(HttpChar::LineFeed.as_u8());
+            let v_nul = vdupq_n_u8(HttpChar::Null.as_u8());
+            let v_colon = vdupq_n_u8(HttpChar::Colon.as_u8());
+            let mut i = 0;
+            let mut colon_pos: Option<usize> = None;
+
+            while i + 16 <= len {
+                let chunk = vld1q_u8(buf.as_ptr().add(i));
+                let has_cr = vmaxvq_u8(vceqq_u8(chunk, v_cr)) != 0;
+                let has_lf = vmaxvq_u8(vceqq_u8(chunk, v_lf)) != 0;
+                let has_nul = vmaxvq_u8(vceqq_u8(chunk, v_nul)) != 0;
+
+                if colon_pos.is_none() {
+                    let has_colon = vmaxvq_u8(vceqq_u8(chunk, v_colon)) != 0;
+                    if !has_cr && !has_lf && !has_nul && !has_colon {
+                        // No interesting bytes — validate TCHAR for all 16
+                        for j in i..i + 16 {
+                            if !TCHAR[*buf.get_unchecked(j) as usize] {
+                                return Err(RequestError::MalformedHeader);
+                            }
+                        }
+                        i += 16;
+                        continue;
+                    }
+                    // Interesting bytes present — scalar walk this chunk
+                    return scan_header_line_scalar(buf, i, colon_pos);
+                }
+
+                // Already have colon — scanning value bytes
+                if has_cr || has_lf || has_nul {
+                    return scan_header_line_scalar(buf, i, colon_pos);
+                }
+
+                i += 16;
+            }
+
+            scan_header_line_scalar(buf, i, colon_pos)
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::cast_sign_loss)]
+mod scan_wasm {
+    use std::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128_load};
+
+    use super::{HeaderLineSpan, RequestError, scan_header_line_scalar};
+    use crate::ascii::HttpChar;
+    use crate::validate::TCHAR;
+
+    /// wasm SIMD fused header line scanner. `u8x16_bitmask` is equivalent
+    /// to SSE2 `_mm_movemask_epi8`, so this mirrors the SSE2 path.
+    ///
+    /// Safety: All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
+    #[inline]
+    pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
+        let len = buf.len();
+        unsafe {
+            let v_cr = u8x16_splat(HttpChar::CarriageReturn.as_u8());
+            let v_lf = u8x16_splat(HttpChar::LineFeed.as_u8());
+            let v_nul = u8x16_splat(HttpChar::Null.as_u8());
+            let v_colon = u8x16_splat(HttpChar::Colon.as_u8());
+            let mut i = 0;
+            let mut colon_pos: Option<usize> = None;
+
+            while i + 16 <= len {
+                let chunk = v128_load(buf.as_ptr().add(i).cast());
+                let cr_mask = u8x16_bitmask(u8x16_eq(chunk, v_cr)) as u32;
+                let lf_mask = u8x16_bitmask(u8x16_eq(chunk, v_lf)) as u32;
+                let nul_mask = u8x16_bitmask(u8x16_eq(chunk, v_nul)) as u32;
+
+                if colon_pos.is_none() {
+                    let colon_mask = u8x16_bitmask(u8x16_eq(chunk, v_colon)) as u32;
+
+                    if colon_mask != 0 {
+                        let colon_bit = colon_mask.trailing_zeros() as usize;
+                        let cpos = i + colon_bit;
+
+                        if cpos == 0 {
+                            return Err(RequestError::MalformedHeader);
+                        }
+
+                        for j in i..cpos {
+                            if !TCHAR[*buf.get_unchecked(j) as usize] {
+                                return Err(RequestError::MalformedHeader);
+                            }
+                        }
+
+                        colon_pos = Some(cpos);
+
+                        if cr_mask != 0 {
+                            let cr_bit = cr_mask.trailing_zeros() as usize;
+                            if cr_bit > colon_bit {
+                                let pos = i + cr_bit;
+                                let before_cr = (1u32 << cr_bit) - 1;
+                                let after_colon = !((1u32 << (colon_bit + 1)) - 1);
+                                let value_mask = before_cr & after_colon;
+                                if ((nul_mask | lf_mask) & value_mask) != 0 {
+                                    return Err(RequestError::MalformedHeader);
+                                }
+                                if pos + 1 < len
+                                    && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
+                                {
+                                    return Ok(HeaderLineSpan {
+                                        colon: cpos,
+                                        line_end: pos,
+                                    });
+                                }
+                                return Err(RequestError::MalformedHeader);
+                            }
+                            return Err(RequestError::MalformedHeader);
+                        }
+
+                        let after_colon = !((1u32 << (colon_bit + 1)) - 1);
+                        if ((nul_mask | lf_mask) & after_colon) != 0 {
+                            return Err(RequestError::MalformedHeader);
+                        }
+
+                        i += 16;
+                        continue;
+                    }
+
+                    if (cr_mask | lf_mask | nul_mask) != 0 {
+                        return Err(RequestError::MalformedHeader);
+                    }
+                    for j in i..i + 16 {
+                        if !TCHAR[*buf.get_unchecked(j) as usize] {
+                            return Err(RequestError::MalformedHeader);
+                        }
+                    }
+                } else {
+                    if cr_mask != 0 {
+                        let cr_bit = cr_mask.trailing_zeros();
+                        let pos = i + cr_bit as usize;
+
+                        let before_mask = (1u32 << cr_bit) - 1;
+                        if ((nul_mask | lf_mask) & before_mask) != 0 {
+                            return Err(RequestError::MalformedHeader);
+                        }
+
+                        if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
+                            return Ok(HeaderLineSpan {
+                                colon: colon_pos.unwrap_unchecked(),
+                                line_end: pos,
+                            });
+                        }
+                        return Err(RequestError::MalformedHeader);
+                    }
+
+                    if (nul_mask | lf_mask) != 0 {
+                        return Err(RequestError::MalformedHeader);
+                    }
+                }
+
+                i += 16;
+            }
+
+            scan_header_line_scalar(buf, i, colon_pos)
+        }
+    }
+}
+
+/// Fused single-pass header line scanner. Finds both the colon (`:`) and
+/// the `\r\n` terminator while validating:
+///   - Header name bytes (before colon) are valid TCHAR
+///   - Header value bytes (after colon) contain no NUL, bare CR, or bare LF
+///   - The colon is not at position 0 (empty header name)
+///
+/// Dispatches to SSE2, NEON, wasm SIMD, or pure scalar depending on target.
+#[inline]
+fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        scan_sse2::scan_header_line(buf)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        scan_neon::scan_header_line(buf)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        scan_wasm::scan_header_line(buf)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     {
         scan_header_line_scalar(buf, 0, None)
     }
