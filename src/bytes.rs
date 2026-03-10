@@ -13,6 +13,7 @@ pub trait ByteSearch {
 
     /// Find the `\r\n\r\n` header terminator at or after `start`.
     fn find_header_end(&self, start: usize) -> Option<usize>;
+
 }
 
 impl ByteSearch for [u8] {
@@ -207,4 +208,5 @@ impl ByteSearch for [u8] {
             None
         }
     }
+
 }

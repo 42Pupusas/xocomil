@@ -245,83 +245,143 @@ impl RequestHeader {
     /// Total number of variants — used to size the O(1) lookup table.
     pub(crate) const COUNT: usize = 18;
 
+    /// Branchless case-insensitive comparison using the OR-0x20 trick.
+    /// Only valid for ASCII header names (enforced by tchar validation).
+    /// The `expected` slice must already be lowercase.
+    #[inline(always)]
+    const fn eq_ci(input: &[u8], expected: &[u8]) -> bool {
+        let mut i = 0;
+        while i < expected.len() {
+            if (input[i] | 0x20) != expected[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     /// Try to match raw header-name bytes (case-insensitive) to a known
     /// variant. Used during parsing to populate the O(1) lookup table.
-    #[inline]
+    ///
+    /// Uses length + first-byte dispatch to avoid full comparisons for
+    /// non-matching headers, and branchless OR-0x20 for the final check.
+    #[inline(always)]
     pub(crate) const fn from_bytes_ignore_case(bytes: &[u8]) -> Option<Self> {
-        // Dispatch on length first to minimise comparisons.
+        // Dispatch on length first, then first byte (lowered) to minimise
+        // comparisons. The OR-0x20 trick lowercases ASCII letters in one
+        // operation with no branch.
         match bytes.len() {
             4 => {
-                if bytes.eq_ignore_ascii_case(b"Host") {
+                if Self::eq_ci(bytes, b"host") {
                     return Some(Self::Host);
                 }
             }
-            6 => {
-                if bytes.eq_ignore_ascii_case(b"Accept") {
-                    return Some(Self::Accept);
+            6 => match bytes[0] | 0x20 {
+                b'a' => {
+                    if Self::eq_ci(bytes, b"accept") {
+                        return Some(Self::Accept);
+                    }
                 }
-                if bytes.eq_ignore_ascii_case(b"Cookie") {
-                    return Some(Self::Cookie);
+                b'c' => {
+                    if Self::eq_ci(bytes, b"cookie") {
+                        return Some(Self::Cookie);
+                    }
                 }
-                if bytes.eq_ignore_ascii_case(b"Origin") {
-                    return Some(Self::Origin);
+                b'o' => {
+                    if Self::eq_ci(bytes, b"origin") {
+                        return Some(Self::Origin);
+                    }
                 }
-            }
-            7 => {
-                if bytes.eq_ignore_ascii_case(b"Referer") {
-                    return Some(Self::Referer);
+                _ => {}
+            },
+            7 => match bytes[0] | 0x20 {
+                b'r' => {
+                    if Self::eq_ci(bytes, b"referer") {
+                        return Some(Self::Referer);
+                    }
                 }
-                if bytes.eq_ignore_ascii_case(b"Upgrade") {
-                    return Some(Self::Upgrade);
+                b'u' => {
+                    if Self::eq_ci(bytes, b"upgrade") {
+                        return Some(Self::Upgrade);
+                    }
                 }
-            }
-            10 => {
-                if bytes.eq_ignore_ascii_case(b"Connection") {
-                    return Some(Self::Connection);
+                _ => {}
+            },
+            10 => match bytes[0] | 0x20 {
+                b'c' => {
+                    if Self::eq_ci(bytes, b"connection") {
+                        return Some(Self::Connection);
+                    }
                 }
-                if bytes.eq_ignore_ascii_case(b"User-Agent") {
-                    return Some(Self::UserAgent);
+                b'u' => {
+                    if Self::eq_ci(bytes, b"user-agent") {
+                        return Some(Self::UserAgent);
+                    }
                 }
-            }
+                _ => {}
+            },
             12 => {
-                if bytes.eq_ignore_ascii_case(b"Content-Type") {
+                if Self::eq_ci(bytes, b"content-type") {
                     return Some(Self::ContentType);
                 }
             }
-            13 => {
-                if bytes.eq_ignore_ascii_case(b"Authorization") {
-                    return Some(Self::Authorization);
+            13 => match bytes[0] | 0x20 {
+                b'a' => {
+                    if Self::eq_ci(bytes, b"authorization") {
+                        return Some(Self::Authorization);
+                    }
                 }
-                if bytes.eq_ignore_ascii_case(b"Cache-Control") {
-                    return Some(Self::CacheControl);
+                b'c' => {
+                    if Self::eq_ci(bytes, b"cache-control") {
+                        return Some(Self::CacheControl);
+                    }
                 }
-                if bytes.eq_ignore_ascii_case(b"If-None-Match") {
-                    return Some(Self::IfNoneMatch);
+                b'i' => {
+                    if Self::eq_ci(bytes, b"if-none-match") {
+                        return Some(Self::IfNoneMatch);
+                    }
                 }
-            }
+                _ => {}
+            },
             14 => {
-                if bytes.eq_ignore_ascii_case(b"Content-Length") {
+                if Self::eq_ci(bytes, b"content-length") {
                     return Some(Self::ContentLength);
                 }
             }
             15 => {
-                if bytes.eq_ignore_ascii_case(b"Accept-Encoding") {
-                    return Some(Self::AcceptEncoding);
-                }
-                if bytes.eq_ignore_ascii_case(b"Accept-Language") {
-                    return Some(Self::AcceptLanguage);
+                // Accept-Encoding and Accept-Language share first byte;
+                // discriminate on byte 7 ('e' vs 'l').
+                if bytes[0] | 0x20 == b'a' {
+                    match bytes[7] | 0x20 {
+                        b'e' => {
+                            if Self::eq_ci(bytes, b"accept-encoding") {
+                                return Some(Self::AcceptEncoding);
+                            }
+                        }
+                        b'l' => {
+                            if Self::eq_ci(bytes, b"accept-language") {
+                                return Some(Self::AcceptLanguage);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
-            17 => {
-                if bytes.eq_ignore_ascii_case(b"If-Modified-Since") {
-                    return Some(Self::IfModifiedSince);
+            17 => match bytes[0] | 0x20 {
+                b'i' => {
+                    if Self::eq_ci(bytes, b"if-modified-since") {
+                        return Some(Self::IfModifiedSince);
+                    }
                 }
-                if bytes.eq_ignore_ascii_case(b"Transfer-Encoding") {
-                    return Some(Self::TransferEncoding);
+                b't' => {
+                    if Self::eq_ci(bytes, b"transfer-encoding") {
+                        return Some(Self::TransferEncoding);
+                    }
                 }
-            }
+                _ => {}
+            },
             25 => {
-                if bytes.eq_ignore_ascii_case(b"Upgrade-Insecure-Requests") {
+                if Self::eq_ci(bytes, b"upgrade-insecure-requests") {
                     return Some(Self::UpgradeInsecureRequests);
                 }
             }

@@ -173,14 +173,23 @@ impl HttpValidate for [u8] {
 
     #[inline]
     fn trim_ows(&self) -> &[u8] {
-        let start = self
-            .iter()
-            .position(|&b| b != b' ' && b != b'\t')
-            .unwrap_or(self.len());
-        let end = self[start..]
-            .iter()
-            .rposition(|&b| b != b' ' && b != b'\t')
-            .map_or(start, |p| start + p + 1);
+        let len = self.len();
+        let mut start = 0;
+        while start < len {
+            let b = unsafe { *self.get_unchecked(start) };
+            if b != b' ' && b != b'\t' {
+                break;
+            }
+            start += 1;
+        }
+        let mut end = len;
+        while end > start {
+            let b = unsafe { *self.get_unchecked(end - 1) };
+            if b != b' ' && b != b'\t' {
+                break;
+            }
+            end -= 1;
+        }
         &self[start..end]
     }
 }

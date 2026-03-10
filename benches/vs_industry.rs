@@ -120,6 +120,24 @@ fn bench_parsing_realistic_browser(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_parsing_long_path(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_long_path");
+
+    let path = "/articles/".to_string() + &"a".repeat(200);
+    let raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let raw = raw.into_bytes();
+
+    group.bench_function("ours", |b| {
+        b.iter(|| Request::<32>::parse(black_box(&raw)).unwrap());
+    });
+
+    group.bench_function("httparse", |b| {
+        b.iter(|| httparse_parse(black_box(&raw)));
+    });
+
+    group.finish();
+}
+
 // ---------------------------------------------------------------------------
 // Header lookup after parsing: ours vs httparse
 // ---------------------------------------------------------------------------
@@ -189,6 +207,7 @@ criterion_group!(
     bench_parsing_htmx,
     bench_parsing_many_headers,
     bench_parsing_realistic_browser,
+    bench_parsing_long_path,
     bench_header_access,
 );
 criterion_main!(benches);

@@ -76,13 +76,15 @@ impl From<RequestError> for io::Error {
     }
 }
 
-/// Find the colon in a header line, validating that every byte before it
-/// is a valid tchar (RFC 7230 §3.2.6). Single pass — no separate scan.
-#[inline]
+/// Find the colon in a header line while validating every byte before it
+/// is a valid tchar (RFC 7230 §3.2.6). Fuses colon search + TCHAR
+/// validation into a single pass over the (short) name portion.
+#[inline(always)]
 fn find_colon_validated(line: &[u8]) -> Result<usize, RequestError> {
+    let len = line.len();
     let mut i = 0;
-    while i < line.len() {
-        // Safety: i < line.len()
+    while i < len {
+        // Safety: i < len
         let b = unsafe { *line.get_unchecked(i) };
         if b == b':' {
             if i == 0 {
@@ -98,15 +100,105 @@ fn find_colon_validated(line: &[u8]) -> Result<usize, RequestError> {
     Err(RequestError::MalformedHeader)
 }
 
-/// Trim leading/trailing OWS and reject forbidden bytes (NUL, CR, LF).
-/// SIMD-accelerated on x86-64 via [`HttpValidate::is_valid_header_value`].
-#[inline]
-fn trim_and_validate_value(raw: &[u8]) -> Result<&[u8], RequestError> {
-    let value = raw.trim_ows();
-    if !value.is_valid_header_value() {
-        return Err(RequestError::MalformedHeader);
+/// Find the `\r\n` line terminator while simultaneously rejecting forbidden
+/// bytes (NUL, bare CR, bare LF) in a single SIMD pass. Returns the offset
+/// of `\r` in the `\r\n` pair.
+///
+/// This fuses what were previously two separate SIMD scans (`find_crlf` +
+/// `is_valid_header_value`) into one pass — three comparisons per 16-byte
+/// chunk instead of two passes with four total comparisons.
+#[inline(always)]
+#[allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_ptr_alignment
+)]
+fn find_crlf_validated(buf: &[u8]) -> Result<usize, RequestError> {
+    let len = buf.len();
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+            _mm_setzero_si128,
+        };
+        // Safety: SSE2 is guaranteed on all x86-64 processors.
+        // All loads stay within `buf[i..i+16]` where `i + 16 <= len`.
+        unsafe {
+            let v_cr = _mm_set1_epi8(b'\r' as i8);
+            let v_lf = _mm_set1_epi8(b'\n' as i8);
+            let v_nul = _mm_setzero_si128();
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
+                let cr_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_cr)) as u32;
+                let lf_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_lf)) as u32;
+                let nul_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_nul)) as u32;
+
+                if cr_mask != 0 {
+                    let cr_bit = cr_mask.trailing_zeros();
+                    let pos = i + cr_bit as usize;
+
+                    // Any NUL or bare LF before this CR is a validation error
+                    let before = cr_bit.wrapping_shl(0).min(31);
+                    let before_mask = (1u32 << before) - 1;
+                    if ((nul_mask | lf_mask) & before_mask) != 0 {
+                        return Err(RequestError::MalformedHeader);
+                    }
+
+                    // Verify \r is followed by \n
+                    if pos + 1 < len && *buf.get_unchecked(pos + 1) == b'\n' {
+                        return Ok(pos);
+                    }
+                    return Err(RequestError::MalformedHeader); // bare CR
+                }
+
+                // No CR in this chunk — any NUL or bare LF is an error
+                if (nul_mask | lf_mask) != 0 {
+                    return Err(RequestError::MalformedHeader);
+                }
+
+                i += 16;
+            }
+
+            // Scalar tail
+            while i < len {
+                let b = *buf.get_unchecked(i);
+                if b == b'\r' {
+                    if i + 1 < len && *buf.get_unchecked(i + 1) == b'\n' {
+                        return Ok(i);
+                    }
+                    return Err(RequestError::MalformedHeader);
+                }
+                if b == b'\n' || b == 0 {
+                    return Err(RequestError::MalformedHeader);
+                }
+                i += 1;
+            }
+
+            Err(RequestError::MalformedHeader) // no CRLF found
+        }
     }
-    Ok(value)
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut i = 0;
+        while i < len {
+            let b = buf[i];
+            if b == b'\r' {
+                if i + 1 < len && buf[i + 1] == b'\n' {
+                    return Ok(i);
+                }
+                return Err(RequestError::MalformedHeader);
+            }
+            if b == b'\n' || b == 0 {
+                return Err(RequestError::MalformedHeader);
+            }
+            i += 1;
+        }
+        Err(RequestError::MalformedHeader)
+    }
 }
 
 /// Result of [`Request::read`]: the parsed request plus metadata about
@@ -356,24 +448,23 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         while pos < header_bytes.len() {
             let remaining = &header_bytes[pos..];
 
-            let Some(hdr_end) = remaining.find_crlf(0) else {
-                break; // no \r\n → incomplete
-            };
-
-            if hdr_end == 0 {
+            // Check for empty line (header terminator \r\n)
+            if remaining.len() >= 2
+                && unsafe { *remaining.get_unchecked(0) } == b'\r'
+                && unsafe { *remaining.get_unchecked(1) } == b'\n'
+            {
                 found_end = true;
                 break;
             }
 
-            // Find colon and validate header name in a single pass.
-            // Every byte before ':' must be a valid tchar.
+            // Fused SIMD: find \r\n + validate no NUL/bare-CR/bare-LF in one pass
+            let hdr_end = find_crlf_validated(remaining)?;
+
+            // Scalar: find colon + validate TCHAR in name (typically 5–20 bytes)
             let colon = find_colon_validated(&remaining[..hdr_end])?;
 
             let name = &remaining[..colon];
-            let value_raw = &remaining[colon + 1..hdr_end];
-
-            // Trim OWS and validate value in one pass
-            let value = trim_and_validate_value(value_raw)?;
+            let value = remaining[colon + 1..hdr_end].trim_ows();
 
             if header_count >= MAX_HDRS {
                 return Err(RequestError::TooManyHeaders);
