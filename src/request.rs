@@ -2,7 +2,7 @@ use std::fmt;
 use std::io::{self, Read};
 
 use crate::bytes::ByteSearch;
-use crate::headers::{Header, HeaderName, HttpVersion, Method};
+use crate::headers::{Header, HeaderName, HttpVersion, Method, RequestHeader};
 
 /// Default maximum byte size for HTTP headers (8 KiB).
 pub const DEFAULT_MAX_HEADER_SIZE: usize = 8192;
@@ -88,10 +88,102 @@ static TCHAR: [bool; 256] = {
     t
 };
 
-/// Check if a byte is a valid HTTP token character.
+/// Find the colon in a header line, validating that every byte before it
+/// is a valid tchar (RFC 7230 §3.2.6). Single pass — no separate scan.
 #[inline]
-const fn is_tchar(b: u8) -> bool {
-    TCHAR[b as usize]
+fn find_colon_validated(line: &[u8]) -> Result<usize, RequestError> {
+    let mut i = 0;
+    while i < line.len() {
+        // Safety: i < line.len()
+        let b = unsafe { *line.get_unchecked(i) };
+        if b == b':' {
+            if i == 0 {
+                return Err(RequestError::MalformedHeader);
+            }
+            return Ok(i);
+        }
+        if !TCHAR[b as usize] {
+            return Err(RequestError::MalformedHeader);
+        }
+        i += 1;
+    }
+    Err(RequestError::MalformedHeader)
+}
+
+/// Trim leading/trailing OWS from a header value and reject forbidden bytes
+/// (NUL, bare CR, bare LF).
+///
+/// The forbidden-byte check uses SSE2 on x86-64 to scan 16 bytes at a time.
+#[inline]
+#[allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_ptr_alignment
+)]
+fn trim_and_validate_value(raw: &[u8]) -> Result<&[u8], RequestError> {
+    // Trim leading OWS
+    let start = raw
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(raw.len());
+
+    // Trim trailing OWS (RFC 7230 §3.2.6)
+    let end = raw[start..]
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(start, |p| start + p + 1);
+
+    let value = &raw[start..end];
+
+    // Validate: no NUL (0x00), bare CR (0x0D), or bare LF (0x0A)
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{
+            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+            _mm_set1_epi8, _mm_setzero_si128,
+        };
+        let len = value.len();
+        // Safety: SSE2 is guaranteed on all x86-64 processors.
+        // All loads stay within `value[i..i+16]` where `i + 16 <= len`.
+        unsafe {
+            let nul = _mm_setzero_si128();
+            let cr = _mm_set1_epi8(b'\r' as i8);
+            let lf = _mm_set1_epi8(b'\n' as i8);
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = _mm_loadu_si128(value.as_ptr().add(i).cast::<__m128i>());
+                let bad = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, nul),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, cr), _mm_cmpeq_epi8(chunk, lf)),
+                );
+                if _mm_movemask_epi8(bad) != 0 {
+                    return Err(RequestError::MalformedHeader);
+                }
+                i += 16;
+            }
+
+            // Scalar tail
+            while i < len {
+                let b = *value.get_unchecked(i);
+                if b == 0 || b == b'\r' || b == b'\n' {
+                    return Err(RequestError::MalformedHeader);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for &b in value {
+            if b == 0 || b == b'\r' || b == b'\n' {
+                return Err(RequestError::MalformedHeader);
+            }
+        }
+    }
+
+    Ok(value)
 }
 
 /// Parsed HTTP/1.1 request (headers only — body is NOT consumed).
@@ -106,6 +198,9 @@ pub struct Request<'buf, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
     path: &'buf [u8],
     headers: [Header<'buf>; MAX_HDRS],
     header_count: usize,
+    /// O(1) lookup table: maps `RequestHeader` discriminant → index in
+    /// `headers`. `u8::MAX` means "not present".
+    known: [u8; RequestHeader::COUNT],
 }
 
 impl<const MAX_HDRS: usize> std::fmt::Debug for Request<'_, MAX_HDRS> {
@@ -153,8 +248,23 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
 
     /// Look up a header value by name (case-insensitive).
     /// Returns the raw bytes of the value.
+    ///
+    /// When called with a [`RequestHeader`](crate::headers::RequestHeader)
+    /// enum variant, this is an O(1) table lookup. For dynamic `&str` names
+    /// it falls back to a linear scan.
     #[inline]
     pub fn header<'name>(&self, name: impl HeaderName<'name>) -> Option<&'buf [u8]> {
+        // Fast path: known header enum → O(1) table lookup
+        if let Some(slot) = name.known_index() {
+            let idx = self.known[slot];
+            return if idx == u8::MAX {
+                None
+            } else {
+                Some(self.headers[idx as usize].value())
+            };
+        }
+
+        // Slow path: dynamic string → linear scan
         let name_bytes = name.as_header_bytes();
         for i in 0..self.header_count {
             if self.headers[i].name().eq_ignore_ascii_case(name_bytes) {
@@ -259,6 +369,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         let path = &request_line[first_space + 1..first_space + 1 + second_space];
 
         let mut headers = [Header::EMPTY; MAX_HDRS];
+        let mut known = [u8::MAX; RequestHeader::COUNT];
         let mut header_count: usize = 0;
         let mut pos = line_end + 2;
         let mut found_end = false;
@@ -275,40 +386,31 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
                 break;
             }
 
-            let line = &remaining[..hdr_end];
-            let colon = line
-                .find_byte(b':')
-                .ok_or(RequestError::MalformedHeader)?;
+            // Find colon and validate header name in a single pass.
+            // Every byte before ':' must be a valid tchar.
+            let colon = find_colon_validated(&remaining[..hdr_end])?;
 
             let name = &remaining[..colon];
-            if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
-                return Err(RequestError::MalformedHeader);
-            }
-
             let value_raw = &remaining[colon + 1..hdr_end];
 
-            // Trim leading OWS
-            let value_start = value_raw
-                .iter()
-                .position(|&b| b != b' ' && b != b'\t')
-                .unwrap_or(value_raw.len());
-
-            // Trim trailing OWS (RFC 7230 §3.2.6)
-            let value_end = value_raw[value_start..]
-                .iter()
-                .rposition(|&b| b != b' ' && b != b'\t')
-                .map_or(value_start, |p| value_start + p + 1);
-
-            let value = &value_raw[value_start..value_end];
-
-            if value.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
-                return Err(RequestError::MalformedHeader);
-            }
+            // Trim OWS and validate value in one pass
+            let value = trim_and_validate_value(value_raw)?;
 
             if header_count >= MAX_HDRS {
                 return Err(RequestError::TooManyHeaders);
             }
             headers[header_count] = Header::new(name, value);
+
+            // Populate O(1) lookup table for known headers (first occurrence wins).
+            // Cast is safe: header_count < MAX_HDRS ≤ 254 (checked above).
+            #[allow(clippy::cast_possible_truncation)]
+            if let Some(rh) = RequestHeader::from_bytes_ignore_case(name) {
+                let slot = rh as usize;
+                if known[slot] == u8::MAX {
+                    known[slot] = header_count as u8;
+                }
+            }
+
             header_count += 1;
 
             pos += hdr_end + 2;
@@ -324,6 +426,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             path,
             headers,
             header_count,
+            known,
         })
     }
 }

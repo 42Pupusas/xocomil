@@ -22,6 +22,14 @@ pub trait HeaderName<'name>: Copy {
         // return static strings, and &str is always valid UTF-8).
         unsafe { std::str::from_utf8_unchecked(self.as_header_bytes()) }
     }
+
+    /// If this name is a known header enum variant, return its index
+    /// into a fixed-size slot table for O(1) lookup. Returns `None`
+    /// for dynamic `&str` names.
+    #[inline]
+    fn known_index(self) -> Option<usize> {
+        None
+    }
 }
 
 impl<'name> HeaderName<'name> for &'name str {
@@ -36,11 +44,15 @@ impl<'name> HeaderName<'name> for &'name str {
     }
 }
 
-
 impl<'name> HeaderName<'name> for RequestHeader {
     #[inline]
     fn as_header_bytes(self) -> &'name [u8] {
         self.as_bytes()
+    }
+
+    #[inline]
+    fn known_index(self) -> Option<usize> {
+        Some(self as usize)
     }
 }
 
@@ -214,6 +226,91 @@ pub enum RequestHeader {
 }
 
 impl RequestHeader {
+    /// Total number of variants — used to size the O(1) lookup table.
+    pub(crate) const COUNT: usize = 17;
+
+    /// Try to match raw header-name bytes (case-insensitive) to a known
+    /// variant. Used during parsing to populate the O(1) lookup table.
+    #[inline]
+    pub(crate) const fn from_bytes_ignore_case(bytes: &[u8]) -> Option<Self> {
+        // Dispatch on length first to minimise comparisons.
+        match bytes.len() {
+            4 => {
+                if bytes.eq_ignore_ascii_case(b"Host") {
+                    return Some(Self::Host);
+                }
+            }
+            6 => {
+                if bytes.eq_ignore_ascii_case(b"Accept") {
+                    return Some(Self::Accept);
+                }
+                if bytes.eq_ignore_ascii_case(b"Cookie") {
+                    return Some(Self::Cookie);
+                }
+                if bytes.eq_ignore_ascii_case(b"Origin") {
+                    return Some(Self::Origin);
+                }
+            }
+            7 => {
+                if bytes.eq_ignore_ascii_case(b"Referer") {
+                    return Some(Self::Referer);
+                }
+                if bytes.eq_ignore_ascii_case(b"Upgrade") {
+                    return Some(Self::Upgrade);
+                }
+            }
+            10 => {
+                if bytes.eq_ignore_ascii_case(b"Connection") {
+                    return Some(Self::Connection);
+                }
+                if bytes.eq_ignore_ascii_case(b"User-Agent") {
+                    return Some(Self::UserAgent);
+                }
+            }
+            12 => {
+                if bytes.eq_ignore_ascii_case(b"Content-Type") {
+                    return Some(Self::ContentType);
+                }
+            }
+            13 => {
+                if bytes.eq_ignore_ascii_case(b"Authorization") {
+                    return Some(Self::Authorization);
+                }
+                if bytes.eq_ignore_ascii_case(b"Cache-Control") {
+                    return Some(Self::CacheControl);
+                }
+                if bytes.eq_ignore_ascii_case(b"If-None-Match") {
+                    return Some(Self::IfNoneMatch);
+                }
+            }
+            14 => {
+                if bytes.eq_ignore_ascii_case(b"Content-Length") {
+                    return Some(Self::ContentLength);
+                }
+            }
+            15 => {
+                if bytes.eq_ignore_ascii_case(b"Accept-Encoding") {
+                    return Some(Self::AcceptEncoding);
+                }
+                if bytes.eq_ignore_ascii_case(b"Accept-Language") {
+                    return Some(Self::AcceptLanguage);
+                }
+            }
+            18 => {
+                if bytes.eq_ignore_ascii_case(b"If-Modified-Since") {
+                    return Some(Self::IfModifiedSince);
+                }
+            }
+            25 => {
+                if bytes.eq_ignore_ascii_case(b"Upgrade-Insecure-Requests") {
+                    return Some(Self::UpgradeInsecureRequests);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -358,6 +455,18 @@ impl StatusCode {
             Self::NotFound => "Not Found",
             Self::MethodNotAllowed => "Method Not Allowed",
             Self::ServiceUnavailable => "Service Unavailable",
+        }
+    }
+
+    /// The full HTTP/1.1 status line including trailing `\r\n`, as a single
+    /// byte slice. Allows writing the status line in one `write_all` call.
+    #[must_use]
+    pub const fn status_line(self) -> &'static [u8] {
+        match self {
+            Self::Ok => b"HTTP/1.1 200 OK\r\n",
+            Self::NotFound => b"HTTP/1.1 404 Not Found\r\n",
+            Self::MethodNotAllowed => b"HTTP/1.1 405 Method Not Allowed\r\n",
+            Self::ServiceUnavailable => b"HTTP/1.1 503 Service Unavailable\r\n",
         }
     }
 }

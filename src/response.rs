@@ -5,27 +5,6 @@ use crate::headers::{Header, HeaderName, StatusCode};
 /// Default maximum number of response headers.
 pub const DEFAULT_MAX_RESPONSE_HEADERS: usize = 16;
 
-/// Write a `u16` as ASCII decimal digits directly to a writer.
-#[inline]
-fn write_u16(writer: &mut impl Write, n: u16) -> io::Result<()> {
-    let mut tmp = [0u8; 5];
-    let mut v = n;
-    let len = if v == 0 {
-        tmp[0] = b'0';
-        1
-    } else {
-        let mut l = 0;
-        while v > 0 {
-            tmp[l] = b'0' + (v % 10) as u8;
-            v /= 10;
-            l += 1;
-        }
-        tmp[..l].reverse();
-        l
-    };
-    writer.write_all(&tmp[..len])
-}
-
 /// An HTTP response builder (status + headers only, no body).
 ///
 /// The body is passed directly to the write method that needs it,
@@ -138,12 +117,8 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     ///
     /// Returns `io::Error` if writing fails.
     pub fn write_headers_to(&self, writer: &mut impl Write) -> io::Result<()> {
-        // Status line: "HTTP/1.1 {code} {reason}\r\n"
-        writer.write_all(b"HTTP/1.1 ")?;
-        write_u16(writer, self.status.code())?;
-        writer.write_all(b" ")?;
-        writer.write_all(self.status.reason().as_bytes())?;
-        writer.write_all(b"\r\n")?;
+        // Status line as a single preformatted write
+        writer.write_all(self.status.status_line())?;
 
         // Headers
         for i in 0..self.header_count {

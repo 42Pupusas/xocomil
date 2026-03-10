@@ -130,23 +130,81 @@ impl ByteSearch for [u8] {
     }
 
     #[inline]
+    #[allow(
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::cast_ptr_alignment
+    )]
     fn find_header_end(&self, start: usize) -> Option<usize> {
         let len = self.len();
         if len < 4 {
             return None;
         }
         let end = len - 3;
-        let mut i = start;
-        while i < end {
-            if self[i] == b'\r'
-                && self[i + 1] == b'\n'
-                && self[i + 2] == b'\r'
-                && self[i + 3] == b'\n'
-            {
-                return Some(i + 4);
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{
+                __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+            };
+            // Safety: SSE2 is guaranteed on all x86-64 processors.
+            // SIMD loads stay within `self[i..i+16]` where `i + 16 <= len`.
+            // Scalar checks at `pos+1..pos+3` stay within bounds because `pos < end`
+            // and `end = len - 3`.
+            unsafe {
+                let cr = _mm_set1_epi8(b'\r' as i8);
+                let mut i = start;
+
+                while i + 16 <= len {
+                    let chunk = _mm_loadu_si128(self.as_ptr().add(i).cast::<__m128i>());
+                    let mut mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, cr)) as u32;
+
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        let pos = i + bit;
+                        if pos < end
+                            && *self.get_unchecked(pos + 1) == b'\n'
+                            && *self.get_unchecked(pos + 2) == b'\r'
+                            && *self.get_unchecked(pos + 3) == b'\n'
+                        {
+                            return Some(pos + 4);
+                        }
+                        mask &= mask - 1;
+                    }
+
+                    i += 16;
+                }
+
+                // Scalar tail
+                while i < end {
+                    if *self.get_unchecked(i) == b'\r'
+                        && *self.get_unchecked(i + 1) == b'\n'
+                        && *self.get_unchecked(i + 2) == b'\r'
+                        && *self.get_unchecked(i + 3) == b'\n'
+                    {
+                        return Some(i + 4);
+                    }
+                    i += 1;
+                }
+
+                None
             }
-            i += 1;
         }
-        None
+
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut i = start;
+            while i < end {
+                if self[i] == b'\r'
+                    && self[i + 1] == b'\n'
+                    && self[i + 2] == b'\r'
+                    && self[i + 3] == b'\n'
+                {
+                    return Some(i + 4);
+                }
+                i += 1;
+            }
+            None
+        }
     }
 }
