@@ -105,6 +105,7 @@ pub struct Response<'resp, const MAX_HDRS: usize = DEFAULT_MAX_RESPONSE_HEADERS>
     status: StatusCode,
     headers: [Header<'resp>; MAX_HDRS],
     header_count: usize,
+    has_content_length: bool,
 }
 
 impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
@@ -114,6 +115,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
             status,
             headers: [Header::EMPTY; MAX_HDRS],
             header_count: 0,
+            has_content_length: false,
         }
     }
 
@@ -150,16 +152,15 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
             ));
         }
         // Reject duplicate Content-Length headers — ambiguous framing that
-        // downstream parsers may resolve inconsistently.
+        // downstream parsers may resolve inconsistently. O(1) via flag.
         if name_bytes.eq_ignore_ascii_case(b"Content-Length") {
-            for i in 0..self.header_count {
-                if self.headers[i].name().eq_ignore_ascii_case(b"Content-Length") {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "duplicate Content-Length header",
-                    ));
-                }
+            if self.has_content_length {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "duplicate Content-Length header",
+                ));
             }
+            self.has_content_length = true;
         }
         self.headers[self.header_count] = Header::new(name_bytes, value);
         self.header_count += 1;
@@ -212,29 +213,35 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
         // Status line
         writer.write_all(self.status.status_line())?;
 
-        // User-supplied headers; track whether Content-Length was set.
-        let mut has_content_length = false;
-        for i in 0..self.header_count {
-            let hdr = &self.headers[i];
-            if hdr.name().eq_ignore_ascii_case(b"Content-Length") {
-                has_content_length = true;
-                // Validate that the manual Content-Length matches the body.
-                let expected = format_usize(body.len());
-                if hdr.value() != expected.as_bytes() {
+        // User-supplied headers. Content-Length mismatch check uses the
+        // flag to skip the per-header case-insensitive scan entirely
+        // when no Content-Length was set (the common path).
+        if self.has_content_length {
+            let expected = format_usize(body.len());
+            for i in 0..self.header_count {
+                let hdr = &self.headers[i];
+                if hdr.name().eq_ignore_ascii_case(b"Content-Length")
+                    && hdr.value() != expected.as_bytes()
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "Content-Length header does not match body length",
                     ));
                 }
+                writer.write_all(hdr.name())?;
+                writer.write_all(b": ")?;
+                writer.write_all(hdr.value())?;
+                writer.write_all(b"\r\n")?;
             }
-            writer.write_all(hdr.name())?;
-            writer.write_all(b": ")?;
-            writer.write_all(hdr.value())?;
-            writer.write_all(b"\r\n")?;
-        }
-
-        // Auto Content-Length when the caller didn't provide one.
-        if !has_content_length {
+        } else {
+            for i in 0..self.header_count {
+                let hdr = &self.headers[i];
+                writer.write_all(hdr.name())?;
+                writer.write_all(b": ")?;
+                writer.write_all(hdr.value())?;
+                writer.write_all(b"\r\n")?;
+            }
+            // Auto Content-Length
             writer.write_all(b"Content-Length: ")?;
             writer.write_all(format_usize(body.len()).as_bytes())?;
             writer.write_all(b"\r\n")?;
@@ -267,7 +274,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
 
         for i in 0..self.header_count {
             let name = self.headers[i].name();
-            if name.eq_ignore_ascii_case(b"Content-Length") {
+            if self.has_content_length && name.eq_ignore_ascii_case(b"Content-Length") {
                 let val = std::str::from_utf8(self.headers[i].value())
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok());

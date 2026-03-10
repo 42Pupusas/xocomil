@@ -118,8 +118,57 @@ impl HttpValidate for [u8] {
     }
 
     #[inline]
+    #[allow(
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::cast_ptr_alignment
+    )]
     fn is_valid_request_target(&self) -> bool {
-        self.iter().all(|&b| b > 0x1F && b != 0x7F)
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{
+                __m128i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8,
+                _mm_movemask_epi8, _mm_set1_epi8,
+            };
+            let len = self.len();
+            // Safety: SSE2 is guaranteed on all x86-64 processors.
+            // All loads stay within `self[i..i+16]` where `i + 16 <= len`.
+            unsafe {
+                let min_valid = _mm_set1_epi8(0x20); // first non-control byte
+                let del = _mm_set1_epi8(0x7F_u8 as i8);
+                let mut i = 0;
+
+                while i + 16 <= len {
+                    let chunk = _mm_loadu_si128(self.as_ptr().add(i).cast::<__m128i>());
+                    // 0xFF where byte >= 0x20 (not a control char)
+                    let not_ctrl = _mm_cmpeq_epi8(_mm_max_epu8(chunk, min_valid), chunk);
+                    // 0xFF where byte == 0x7F
+                    let is_del = _mm_cmpeq_epi8(chunk, del);
+                    // 0xFF where byte is valid: not control AND not DEL
+                    let good = _mm_andnot_si128(is_del, not_ctrl);
+                    if _mm_movemask_epi8(good) != 0xFFFF {
+                        return false;
+                    }
+                    i += 16;
+                }
+
+                // Scalar tail
+                while i < len {
+                    let b = *self.get_unchecked(i);
+                    if b <= 0x1F || b == 0x7F {
+                        return false;
+                    }
+                    i += 1;
+                }
+
+                true
+            }
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.iter().all(|&b| b > 0x1F && b != 0x7F)
+        }
     }
 
     #[inline]

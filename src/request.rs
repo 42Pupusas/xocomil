@@ -352,8 +352,6 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         let mut header_count: usize = 0;
         let mut pos = line_end + 2;
         let mut found_end = false;
-        let mut has_transfer_encoding = false;
-        let mut has_content_length = false;
 
         while pos < header_bytes.len() {
             let remaining = &header_bytes[pos..];
@@ -383,29 +381,22 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             headers[header_count] = Header::new(name, value);
 
             // Populate O(1) lookup table for known headers.
-            // Reject duplicate Host and Content-Length headers
-            // (RFC 7230 §5.4, §3.3.3).
+            // Reject duplicate Host, Content-Length, and Transfer-Encoding
+            // headers (RFC 7230 §5.4, §3.3.3). Duplicate TE is a request
+            // smuggling vector (RFC 7230 §3.3.3 item 3).
             #[allow(clippy::cast_possible_truncation)]
             if let Some(rh) = RequestHeader::from_bytes_ignore_case(name) {
                 let slot = rh as usize;
                 if known[slot] == u8::MAX {
                     known[slot] = header_count as u8;
-                } else if matches!(rh, RequestHeader::Host | RequestHeader::ContentLength) {
+                } else if matches!(
+                    rh,
+                    RequestHeader::Host
+                        | RequestHeader::ContentLength
+                        | RequestHeader::TransferEncoding
+                ) {
                     return Err(RequestError::DuplicateHeader);
                 }
-            }
-
-            // Track Transfer-Encoding and Content-Length for conflict and
-            // duplicate detection. Duplicate Transfer-Encoding headers are
-            // a request smuggling vector (RFC 7230 §3.3.3 item 3).
-            if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
-                if has_transfer_encoding {
-                    return Err(RequestError::DuplicateHeader);
-                }
-                has_transfer_encoding = true;
-            }
-            if name.eq_ignore_ascii_case(b"Content-Length") {
-                has_content_length = true;
             }
 
             header_count += 1;
@@ -417,16 +408,20 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             return Err(RequestError::IncompleteHeaders);
         }
 
+        // Use the O(1) lookup table for conflict detection — no extra scans.
+        let has_te = known[RequestHeader::TransferEncoding as usize] != u8::MAX;
+        let has_cl = known[RequestHeader::ContentLength as usize] != u8::MAX;
+
         // RFC 7230 §3.3.3: reject requests with both Transfer-Encoding
         // and Content-Length, as this is a classic request smuggling vector.
-        if has_transfer_encoding && has_content_length {
+        if has_te && has_cl {
             return Err(RequestError::ConflictingHeaders);
         }
 
         // GET and HEAD have no defined body semantics. A Transfer-Encoding
         // header on these methods is a smuggling vector: a proxy may forward
         // the TE header while the origin ignores the body, causing desync.
-        if has_transfer_encoding && matches!(method, Method::Get | Method::Head) {
+        if has_te && matches!(method, Method::Get | Method::Head) {
             return Err(RequestError::ConflictingHeaders);
         }
 

@@ -236,13 +236,14 @@ pub enum RequestHeader {
     Origin,
     Referer,
     UserAgent,
+    TransferEncoding,
     Upgrade,
     UpgradeInsecureRequests,
 }
 
 impl RequestHeader {
     /// Total number of variants — used to size the O(1) lookup table.
-    pub(crate) const COUNT: usize = 17;
+    pub(crate) const COUNT: usize = 18;
 
     /// Try to match raw header-name bytes (case-insensitive) to a known
     /// variant. Used during parsing to populate the O(1) lookup table.
@@ -315,6 +316,9 @@ impl RequestHeader {
                 if bytes.eq_ignore_ascii_case(b"If-Modified-Since") {
                     return Some(Self::IfModifiedSince);
                 }
+                if bytes.eq_ignore_ascii_case(b"Transfer-Encoding") {
+                    return Some(Self::TransferEncoding);
+                }
             }
             25 => {
                 if bytes.eq_ignore_ascii_case(b"Upgrade-Insecure-Requests") {
@@ -345,6 +349,7 @@ impl RequestHeader {
             Self::Origin => "Origin",
             Self::Referer => "Referer",
             Self::UserAgent => "User-Agent",
+            Self::TransferEncoding => "Transfer-Encoding",
             Self::Upgrade => "Upgrade",
             Self::UpgradeInsecureRequests => "Upgrade-Insecure-Requests",
         }
@@ -369,6 +374,7 @@ impl RequestHeader {
             Self::Origin => b"Origin",
             Self::Referer => b"Referer",
             Self::UserAgent => b"User-Agent",
+            Self::TransferEncoding => b"Transfer-Encoding",
             Self::Upgrade => b"Upgrade",
             Self::UpgradeInsecureRequests => b"Upgrade-Insecure-Requests",
         }
