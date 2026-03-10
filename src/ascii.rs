@@ -30,7 +30,6 @@
 #[repr(u8)]
 pub enum HttpChar {
     // ---- Control / forbidden ------------------------------------------------
-
     /// NUL (0x00) — forbidden in header values (response-splitting vector).
     Null = 0x00,
     /// Horizontal tab (0x09) — optional whitespace (OWS) per RFC 7230 §3.2.6.
@@ -41,7 +40,6 @@ pub enum HttpChar {
     CarriageReturn = b'\r',
 
     // ---- Printable delimiters -----------------------------------------------
-
     /// Space (0x20) — request-line element delimiter, OWS character.
     Space = b' ',
     /// ASCII digit zero (0x30) — base for decimal digit encoding.
@@ -50,7 +48,6 @@ pub enum HttpChar {
     Colon = b':',
 
     // ---- Upper boundary -----------------------------------------------------
-
     /// DEL (0x7F) — forbidden in request targets (RFC 7230 §3.1.1).
     Delete = 0x7F,
 }

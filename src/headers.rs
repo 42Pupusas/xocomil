@@ -220,6 +220,7 @@ impl HttpVersion {
 /// Use with [`crate::request::Request::header`] for type-safe, zero-cost lookups.
 /// Each variant maps to its canonical HTTP header string via [`as_str`](Self::as_str).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RequestHeader {
     Host,
     Accept,
@@ -244,6 +245,9 @@ pub enum RequestHeader {
 impl RequestHeader {
     /// Total number of variants — used to size the O(1) lookup table.
     pub(crate) const COUNT: usize = 18;
+
+    // Compile-time check: if you add a variant, update COUNT.
+    const _ASSERT_COUNT: () = assert!(Self::UpgradeInsecureRequests as usize + 1 == Self::COUNT);
 
     /// Branchless case-insensitive comparison using the OR-0x20 trick.
     /// Only valid for ASCII header names (enforced by tchar validation).

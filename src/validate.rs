@@ -1,8 +1,8 @@
 //! HTTP validation as an extension trait on `[u8]`.
 //!
 //! Provides RFC 7230 conformance checks for header names, header values,
-//! and request targets. The forbidden-byte check for header values uses
-//! SSE2 on x86-64 (16 bytes per iteration) with a scalar fallback.
+//! and request targets. The forbidden-byte checks use SIMD on x86-64
+//! (SSE2), aarch64 (NEON), and wasm32 (simd128), with a scalar fallback.
 
 use crate::ascii::HttpChar;
 
@@ -60,6 +60,290 @@ pub trait HttpValidate {
     fn trim_ows(&self) -> &[u8];
 }
 
+// ---------------------------------------------------------------------------
+// Architecture-specific helpers
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_ptr_alignment
+)]
+mod sse2 {
+    use std::arch::x86_64::{
+        __m128i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8,
+        _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setzero_si128,
+    };
+
+    use crate::ascii::HttpChar;
+
+    /// Safety: SSE2 is guaranteed on all x86-64 processors.
+    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
+    #[inline]
+    pub(super) fn is_valid_header_value(buf: &[u8]) -> bool {
+        let len = buf.len();
+        unsafe {
+            let nul = _mm_setzero_si128();
+            let cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
+            let lf = _mm_set1_epi8(HttpChar::LineFeed.as_i8());
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
+                let bad = _mm_or_si128(
+                    _mm_cmpeq_epi8(chunk, nul),
+                    _mm_or_si128(_mm_cmpeq_epi8(chunk, cr), _mm_cmpeq_epi8(chunk, lf)),
+                );
+                if _mm_movemask_epi8(bad) != 0 {
+                    return false;
+                }
+                i += 16;
+            }
+
+            while i < len {
+                let b = *buf.get_unchecked(i);
+                if b == HttpChar::Null || b == HttpChar::CarriageReturn || b == HttpChar::LineFeed {
+                    return false;
+                }
+                i += 1;
+            }
+
+            true
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_valid_request_target(buf: &[u8]) -> bool {
+        let len = buf.len();
+        unsafe {
+            let min_valid = _mm_set1_epi8(HttpChar::Space.as_i8());
+            let del = _mm_set1_epi8(HttpChar::Delete.as_i8());
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
+                let not_ctrl = _mm_cmpeq_epi8(_mm_max_epu8(chunk, min_valid), chunk);
+                let is_del = _mm_cmpeq_epi8(chunk, del);
+                let good = _mm_andnot_si128(is_del, not_ctrl);
+                if _mm_movemask_epi8(good) != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+
+            while i < len {
+                let b = *buf.get_unchecked(i);
+                if b <= 0x1F || b == HttpChar::Delete {
+                    return false;
+                }
+                i += 1;
+            }
+
+            true
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::{
+        vbicq_u8, vceqq_u8, vcgeq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vminvq_u8, vorrq_u8,
+    };
+
+    use crate::ascii::HttpChar;
+
+    /// Safety: NEON is guaranteed on all aarch64 processors.
+    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
+    #[inline]
+    pub(super) fn is_valid_header_value(buf: &[u8]) -> bool {
+        let len = buf.len();
+        unsafe {
+            let nul = vdupq_n_u8(HttpChar::Null.as_u8());
+            let cr = vdupq_n_u8(HttpChar::CarriageReturn.as_u8());
+            let lf = vdupq_n_u8(HttpChar::LineFeed.as_u8());
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = vld1q_u8(buf.as_ptr().add(i));
+                let bad = vorrq_u8(
+                    vceqq_u8(chunk, nul),
+                    vorrq_u8(vceqq_u8(chunk, cr), vceqq_u8(chunk, lf)),
+                );
+                if vmaxvq_u8(bad) != 0 {
+                    return false;
+                }
+                i += 16;
+            }
+
+            while i < len {
+                let b = *buf.get_unchecked(i);
+                if b == HttpChar::Null || b == HttpChar::CarriageReturn || b == HttpChar::LineFeed {
+                    return false;
+                }
+                i += 1;
+            }
+
+            true
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_valid_request_target(buf: &[u8]) -> bool {
+        let len = buf.len();
+        unsafe {
+            let min_valid = vdupq_n_u8(HttpChar::Space.as_u8());
+            let del = vdupq_n_u8(HttpChar::Delete.as_u8());
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = vld1q_u8(buf.as_ptr().add(i));
+                let not_ctrl = vcgeq_u8(chunk, min_valid);
+                let is_del = vceqq_u8(chunk, del);
+                let good = vbicq_u8(not_ctrl, is_del);
+                if vminvq_u8(good) == 0 {
+                    return false;
+                }
+                i += 16;
+            }
+
+            while i < len {
+                let b = *buf.get_unchecked(i);
+                if b <= 0x1F || b == HttpChar::Delete {
+                    return false;
+                }
+                i += 1;
+            }
+
+            true
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::cast_sign_loss)]
+mod wasm_simd {
+    use std::arch::wasm32::{
+        u8x16_bitmask, u8x16_eq, u8x16_max, u8x16_splat, v128_andnot, v128_load, v128_or,
+    };
+
+    use crate::ascii::HttpChar;
+
+    #[inline]
+    pub(super) fn is_valid_header_value(buf: &[u8]) -> bool {
+        let len = buf.len();
+        unsafe {
+            let nul = u8x16_splat(HttpChar::Null.as_u8());
+            let cr = u8x16_splat(HttpChar::CarriageReturn.as_u8());
+            let lf = u8x16_splat(HttpChar::LineFeed.as_u8());
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = v128_load(buf.as_ptr().add(i).cast());
+                let bad = v128_or(
+                    u8x16_eq(chunk, nul),
+                    v128_or(u8x16_eq(chunk, cr), u8x16_eq(chunk, lf)),
+                );
+                if u8x16_bitmask(bad) != 0 {
+                    return false;
+                }
+                i += 16;
+            }
+
+            while i < len {
+                let b = *buf.get_unchecked(i);
+                if b == HttpChar::Null || b == HttpChar::CarriageReturn || b == HttpChar::LineFeed {
+                    return false;
+                }
+                i += 1;
+            }
+
+            true
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_valid_request_target(buf: &[u8]) -> bool {
+        let len = buf.len();
+        unsafe {
+            let min_valid = u8x16_splat(HttpChar::Space.as_u8());
+            let del = u8x16_splat(HttpChar::Delete.as_u8());
+            let mut i = 0;
+
+            while i + 16 <= len {
+                let chunk = v128_load(buf.as_ptr().add(i).cast());
+                let not_ctrl = u8x16_eq(u8x16_max(chunk, min_valid), chunk);
+                let is_del = u8x16_eq(chunk, del);
+                let good = v128_andnot(not_ctrl, is_del);
+                if u8x16_bitmask(good) != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+
+            while i < len {
+                let b = *buf.get_unchecked(i);
+                if b <= 0x1F || b == HttpChar::Delete {
+                    return false;
+                }
+                i += 1;
+            }
+
+            true
+        }
+    }
+}
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+mod scalar {
+    use crate::ascii::HttpChar;
+
+    #[inline]
+    pub(super) fn is_valid_header_value(buf: &[u8]) -> bool {
+        buf.iter().all(|&b| {
+            b != HttpChar::Null && b != HttpChar::CarriageReturn && b != HttpChar::LineFeed
+        })
+    }
+
+    #[inline]
+    pub(super) fn is_valid_request_target(buf: &[u8]) -> bool {
+        buf.iter().all(|&b| b > 0x1F && b != HttpChar::Delete)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+macro_rules! dispatch_validate {
+    ($fn_name:ident, $buf:expr) => {{
+        #[cfg(target_arch = "x86_64")]
+        {
+            sse2::$fn_name($buf)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            neon::$fn_name($buf)
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            wasm_simd::$fn_name($buf)
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        {
+            scalar::$fn_name($buf)
+        }
+    }};
+}
+
 impl HttpValidate for [u8] {
     #[inline]
     fn is_valid_token(&self) -> bool {
@@ -67,110 +351,13 @@ impl HttpValidate for [u8] {
     }
 
     #[inline]
-    #[allow(
-        clippy::cast_possible_wrap,
-        clippy::cast_sign_loss,
-        clippy::cast_ptr_alignment
-    )]
     fn is_valid_header_value(&self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{
-                __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-                _mm_set1_epi8, _mm_setzero_si128,
-            };
-            let len = self.len();
-            // Safety: SSE2 is guaranteed on all x86-64 processors.
-            // All loads stay within `self[i..i+16]` where `i + 16 <= len`.
-            unsafe {
-                let nul = _mm_setzero_si128();
-                let cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
-                let lf = _mm_set1_epi8(HttpChar::LineFeed.as_i8());
-                let mut i = 0;
-
-                while i + 16 <= len {
-                    let chunk = _mm_loadu_si128(self.as_ptr().add(i).cast::<__m128i>());
-                    let bad = _mm_or_si128(
-                        _mm_cmpeq_epi8(chunk, nul),
-                        _mm_or_si128(_mm_cmpeq_epi8(chunk, cr), _mm_cmpeq_epi8(chunk, lf)),
-                    );
-                    if _mm_movemask_epi8(bad) != 0 {
-                        return false;
-                    }
-                    i += 16;
-                }
-
-                // Scalar tail
-                while i < len {
-                    let b = *self.get_unchecked(i);
-                    if b == HttpChar::Null || b == HttpChar::CarriageReturn || b == HttpChar::LineFeed {
-                        return false;
-                    }
-                    i += 1;
-                }
-
-                true
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            self.iter().all(|&b| b != HttpChar::Null && b != HttpChar::CarriageReturn && b != HttpChar::LineFeed)
-        }
+        dispatch_validate!(is_valid_header_value, self)
     }
 
     #[inline]
-    #[allow(
-        clippy::cast_possible_wrap,
-        clippy::cast_sign_loss,
-        clippy::cast_ptr_alignment
-    )]
     fn is_valid_request_target(&self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{
-                __m128i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8,
-                _mm_movemask_epi8, _mm_set1_epi8,
-            };
-            let len = self.len();
-            // Safety: SSE2 is guaranteed on all x86-64 processors.
-            // All loads stay within `self[i..i+16]` where `i + 16 <= len`.
-            unsafe {
-                let min_valid = _mm_set1_epi8(HttpChar::Space.as_i8());
-                let del = _mm_set1_epi8(HttpChar::Delete.as_i8());
-                let mut i = 0;
-
-                while i + 16 <= len {
-                    let chunk = _mm_loadu_si128(self.as_ptr().add(i).cast::<__m128i>());
-                    // 0xFF where byte >= 0x20 (not a control char)
-                    let not_ctrl = _mm_cmpeq_epi8(_mm_max_epu8(chunk, min_valid), chunk);
-                    // 0xFF where byte == 0x7F
-                    let is_del = _mm_cmpeq_epi8(chunk, del);
-                    // 0xFF where byte is valid: not control AND not DEL
-                    let good = _mm_andnot_si128(is_del, not_ctrl);
-                    if _mm_movemask_epi8(good) != 0xFFFF {
-                        return false;
-                    }
-                    i += 16;
-                }
-
-                // Scalar tail
-                while i < len {
-                    let b = *self.get_unchecked(i);
-                    if b <= 0x1F || b == HttpChar::Delete {
-                        return false;
-                    }
-                    i += 1;
-                }
-
-                true
-            }
-        }
-
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            self.iter().all(|&b| b > 0x1F && b != HttpChar::Delete)
-        }
+        dispatch_validate!(is_valid_request_target, self)
     }
 
     #[inline]
@@ -178,16 +365,14 @@ impl HttpValidate for [u8] {
         let len = self.len();
         let mut start = 0;
         while start < len {
-            let b = unsafe { *self.get_unchecked(start) };
-            if b != HttpChar::Space && b != HttpChar::HorizontalTab {
+            if self[start] != HttpChar::Space && self[start] != HttpChar::HorizontalTab {
                 break;
             }
             start += 1;
         }
         let mut end = len;
         while end > start {
-            let b = unsafe { *self.get_unchecked(end - 1) };
-            if b != HttpChar::Space && b != HttpChar::HorizontalTab {
+            if self[end - 1] != HttpChar::Space && self[end - 1] != HttpChar::HorizontalTab {
                 break;
             }
             end -= 1;

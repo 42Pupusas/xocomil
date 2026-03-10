@@ -9,18 +9,12 @@ use xocomil::request::Request;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Parse with httparse the same way hyper does internally.
-fn httparse_parse(buf: &[u8]) -> (&str, Vec<(&str, &str)>) {
+/// Parse with httparse — no allocation in the hot path, matching the
+/// zero-alloc discipline of our parser for a fair comparison.
+fn httparse_parse(buf: &[u8]) -> httparse::Status<usize> {
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut req = httparse::Request::new(&mut headers);
-    req.parse(buf).unwrap();
-    let path = req.path.unwrap();
-    let hdrs: Vec<(&str, &str)> = req
-        .headers
-        .iter()
-        .map(|h| (h.name, std::str::from_utf8(h.value).unwrap()))
-        .collect();
-    (path, hdrs)
+    req.parse(buf).unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -47,15 +41,15 @@ fn bench_parsing_htmx(c: &mut Criterion) {
     let mut group = c.benchmark_group("parse_htmx_request");
 
     let raw = b"GET /about HTTP/1.1\r\n\
-        Host: localhost:8080\r\n\
-        Accept: text/html\r\n\
-        HX-Request: true\r\n\
-        HX-Target: #content\r\n\
-        HX-Current-URL: http://localhost:8080/\r\n\
-        User-Agent: Mozilla/5.0\r\n\
-        Accept-Language: en-US,en;q=0.9\r\n\
-        Connection: keep-alive\r\n\
-        \r\n";
+Host: localhost:8080\r\n\
+Accept: text/html\r\n\
+HX-Request: true\r\n\
+HX-Target: #content\r\n\
+HX-Current-URL: http://localhost:8080/\r\n\
+User-Agent: Mozilla/5.0\r\n\
+Accept-Language: en-US,en;q=0.9\r\n\
+Connection: keep-alive\r\n\
+\r\n";
 
     group.bench_function("ours", |b| {
         b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
@@ -93,21 +87,21 @@ fn bench_parsing_realistic_browser(c: &mut Criterion) {
 
     // Realistic Chrome request headers
     let raw = b"GET /articles/digital-signatures-explained HTTP/1.1\r\n\
-        Host: authentidoc.com\r\n\
-        Connection: keep-alive\r\n\
-        Cache-Control: max-age=0\r\n\
-        Upgrade-Insecure-Requests: 1\r\n\
-        User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n\
-        Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\r\n\
-        Accept-Encoding: gzip, deflate, br\r\n\
-        Accept-Language: en-US,en;q=0.9,es;q=0.8\r\n\
-        Cookie: session=abc123; theme=dark\r\n\
-        If-None-Match: \"etag-value\"\r\n\
-        HX-Request: true\r\n\
-        HX-Target: #content\r\n\
-        HX-Current-URL: https://authentidoc.com/\r\n\
-        HX-Trigger: nav-link\r\n\
-        \r\n";
+Host: authentidoc.com\r\n\
+Connection: keep-alive\r\n\
+Cache-Control: max-age=0\r\n\
+Upgrade-Insecure-Requests: 1\r\n\
+User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36\r\n\
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8\r\n\
+Accept-Encoding: gzip, deflate, br\r\n\
+Accept-Language: en-US,en;q=0.9,es;q=0.8\r\n\
+Cookie: session=abc123; theme=dark\r\n\
+If-None-Match: \"etag-value\"\r\n\
+HX-Request: true\r\n\
+HX-Target: #content\r\n\
+HX-Current-URL: https://authentidoc.com/\r\n\
+HX-Trigger: nav-link\r\n\
+\r\n";
 
     group.bench_function("ours", |b| {
         b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
@@ -146,15 +140,15 @@ fn bench_header_access(c: &mut Criterion) {
     let mut group = c.benchmark_group("header_access");
 
     let raw = b"GET / HTTP/1.1\r\n\
-        Host: localhost:8080\r\n\
-        Accept: text/html\r\n\
-        HX-Request: true\r\n\
-        HX-History-Restore-Request: false\r\n\
-        User-Agent: Mozilla/5.0\r\n\
-        Accept-Language: en-US\r\n\
-        Cache-Control: no-cache\r\n\
-        Connection: keep-alive\r\n\
-        \r\n";
+Host: localhost:8080\r\n\
+Accept: text/html\r\n\
+HX-Request: true\r\n\
+HX-History-Restore-Request: false\r\n\
+User-Agent: Mozilla/5.0\r\n\
+Accept-Language: en-US\r\n\
+Cache-Control: no-cache\r\n\
+Connection: keep-alive\r\n\
+\r\n";
 
     // Our parsed request
     let our_req: Request = Request::parse(raw).unwrap();
@@ -175,7 +169,7 @@ fn bench_header_access(c: &mut Criterion) {
                 .headers
                 .iter()
                 .find(|h| h.name.eq_ignore_ascii_case("HX-Request"))
-                .map(|h| std::str::from_utf8(h.value).unwrap())
+                .map(|h| h.value)
         });
     });
 
@@ -190,7 +184,7 @@ fn bench_header_access(c: &mut Criterion) {
                 .headers
                 .iter()
                 .find(|h| h.name.eq_ignore_ascii_case("X-Nonexistent"))
-                .map(|h| std::str::from_utf8(h.value).unwrap())
+                .map(|h| h.value)
         });
     });
 

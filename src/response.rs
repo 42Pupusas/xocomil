@@ -106,7 +106,8 @@ pub struct Response<'resp, const MAX_HDRS: usize = DEFAULT_MAX_RESPONSE_HEADERS>
     status: StatusCode,
     headers: [Header<'resp>; MAX_HDRS],
     header_count: usize,
-    has_content_length: bool,
+    /// Index of the Content-Length header in `headers`, or `usize::MAX` if absent.
+    content_length_idx: usize,
 }
 
 impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
@@ -116,8 +117,14 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
             status,
             headers: [Header::EMPTY; MAX_HDRS],
             header_count: 0,
-            has_content_length: false,
+            content_length_idx: usize::MAX,
         }
+    }
+
+    /// Returns `true` if a `Content-Length` header has been set.
+    #[inline]
+    const fn has_content_length(&self) -> bool {
+        self.content_length_idx != usize::MAX
     }
 
     /// Add a header to the response.
@@ -153,19 +160,33 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
             ));
         }
         // Reject duplicate Content-Length headers — ambiguous framing that
-        // downstream parsers may resolve inconsistently. O(1) via flag.
+        // downstream parsers may resolve inconsistently. O(1) via index.
         if name_bytes.eq_ignore_ascii_case(b"Content-Length") {
-            if self.has_content_length {
+            if self.has_content_length() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "duplicate Content-Length header",
                 ));
             }
-            self.has_content_length = true;
+            self.content_length_idx = self.header_count;
         }
         self.headers[self.header_count] = Header::new(name_bytes, value);
         self.header_count += 1;
         Ok(self)
+    }
+
+    /// Write the status line and all user-supplied headers (without the
+    /// terminal blank line). Used by both `write_headers_to` and `write`.
+    fn write_status_and_headers(&self, writer: &mut impl Write) -> io::Result<()> {
+        writer.write_all(self.status.status_line())?;
+        for i in 0..self.header_count {
+            let hdr = &self.headers[i];
+            writer.write_all(hdr.name())?;
+            writer.write_all(b": ")?;
+            writer.write_all(hdr.value())?;
+            writer.write_all(b"\r\n")?;
+        }
+        Ok(())
     }
 
     /// Write only the status line and headers to the writer.
@@ -181,19 +202,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     ///
     /// Returns `io::Error` if writing fails.
     pub fn write_headers_to(&self, writer: &mut impl Write) -> io::Result<()> {
-        // Status line as a single preformatted write
-        writer.write_all(self.status.status_line())?;
-
-        // Headers
-        for i in 0..self.header_count {
-            let hdr = &self.headers[i];
-            writer.write_all(hdr.name())?;
-            writer.write_all(b": ")?;
-            writer.write_all(hdr.value())?;
-            writer.write_all(b"\r\n")?;
-        }
-
-        // End of headers
+        self.write_status_and_headers(writer)?;
         writer.write_all(b"\r\n")
     }
 
@@ -211,38 +220,22 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     /// Returns `io::Error` if writing to the writer fails, or if a
     /// manually-set `Content-Length` does not match the body length.
     pub fn write(self, writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
-        // Status line
-        writer.write_all(self.status.status_line())?;
-
-        // User-supplied headers. Content-Length mismatch check uses the
-        // flag to skip the per-header case-insensitive scan entirely
-        // when no Content-Length was set (the common path).
-        if self.has_content_length {
+        // Validate Content-Length mismatch before writing anything. O(1) via stored index.
+        if self.has_content_length() {
             let expected = format_usize(body.len());
-            for i in 0..self.header_count {
-                let hdr = &self.headers[i];
-                if hdr.name().eq_ignore_ascii_case(b"Content-Length")
-                    && hdr.value() != expected.as_bytes()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Content-Length header does not match body length",
-                    ));
-                }
-                writer.write_all(hdr.name())?;
-                writer.write_all(b": ")?;
-                writer.write_all(hdr.value())?;
-                writer.write_all(b"\r\n")?;
+            if self.headers[self.content_length_idx].value() != expected.as_bytes() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Content-Length header does not match body length",
+                ));
             }
-        } else {
-            for i in 0..self.header_count {
-                let hdr = &self.headers[i];
-                writer.write_all(hdr.name())?;
-                writer.write_all(b": ")?;
-                writer.write_all(hdr.value())?;
-                writer.write_all(b"\r\n")?;
-            }
-            // Auto Content-Length
+        }
+
+        // Status line + user-supplied headers
+        self.write_status_and_headers(writer)?;
+
+        // Auto Content-Length when not manually set
+        if !self.has_content_length() {
             writer.write_all(b"Content-Length: ")?;
             writer.write_all(format_usize(body.len()).as_bytes())?;
             writer.write_all(b"\r\n")?;
@@ -273,20 +266,27 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
         let mut content_length: Option<u64> = None;
         let mut has_transfer_encoding = false;
 
+        // O(1) Content-Length lookup via stored index.
+        if self.has_content_length() {
+            let val = std::str::from_utf8(self.headers[self.content_length_idx].value())
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok());
+            content_length = Some(val.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Content-Length is not a valid integer",
+                )
+            })?);
+        }
+
+        // Still need a linear scan for Transfer-Encoding (no stored index).
         for i in 0..self.header_count {
-            let name = self.headers[i].name();
-            if self.has_content_length && name.eq_ignore_ascii_case(b"Content-Length") {
-                let val = std::str::from_utf8(self.headers[i].value())
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok());
-                content_length = Some(val.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Content-Length is not a valid integer",
-                    )
-                })?);
-            } else if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
+            if self.headers[i]
+                .name()
+                .eq_ignore_ascii_case(b"Transfer-Encoding")
+            {
                 has_transfer_encoding = true;
+                break;
             }
         }
 
@@ -543,50 +543,43 @@ mod tests {
 
     #[test]
     fn rejects_value_with_nul() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("X-Bad", b"val\x00ue");
+        let result = Response::<16>::new(StatusCode::Ok).header("X-Bad", b"val\x00ue");
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_value_with_bare_cr() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("X-Bad", b"val\rue");
+        let result = Response::<16>::new(StatusCode::Ok).header("X-Bad", b"val\rue");
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_value_with_bare_lf() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("X-Bad", b"val\nue");
+        let result = Response::<16>::new(StatusCode::Ok).header("X-Bad", b"val\nue");
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_invalid_header_name() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("Bad Name", b"value");
+        let result = Response::<16>::new(StatusCode::Ok).header("Bad Name", b"value");
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_header_name_with_crlf() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("Bad\r\nName", b"value");
+        let result = Response::<16>::new(StatusCode::Ok).header("Bad\r\nName", b"value");
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_empty_header_name() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("", b"value");
+        let result = Response::<16>::new(StatusCode::Ok).header("", b"value");
         assert!(result.is_err());
     }
 
     #[test]
     fn allows_valid_header_value_with_high_bytes() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("X-Custom", &[0x80, 0xFF, 0xFE]);
+        let result = Response::<16>::new(StatusCode::Ok).header("X-Custom", &[0x80, 0xFF, 0xFE]);
         assert!(result.is_ok());
     }
 

@@ -175,6 +175,10 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                         let colon_bit = colon_mask.trailing_zeros() as usize;
                         let cpos = i + colon_bit;
 
+                        // cpos is relative to the start of `buf`, which is
+                        // already the sub-slice for this header line. So
+                        // cpos == 0 means the colon is the very first byte,
+                        // i.e. empty header name — reject per RFC 7230.
                         if cpos == 0 {
                             return Err(RequestError::MalformedHeader);
                         }
@@ -193,15 +197,21 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                             let cr_bit = cr_mask.trailing_zeros() as usize;
                             if cr_bit > colon_bit {
                                 let pos = i + cr_bit;
-                                // Validate no NUL/LF between colon and CR
-                                let before_cr = (1u32 << cr_bit.min(31)) - 1;
-                                let after_colon = !((1u32 << (colon_bit + 1).min(31)) - 1);
+                                // Validate no NUL/LF between colon and CR.
+                                // cr_bit and colon_bit are always 0..15 from a 16-bit movemask.
+                                let before_cr = (1u32 << cr_bit) - 1;
+                                let after_colon = !((1u32 << (colon_bit + 1)) - 1);
                                 let value_mask = before_cr & after_colon;
                                 if ((nul_mask | lf_mask) & value_mask) != 0 {
                                     return Err(RequestError::MalformedHeader);
                                 }
-                                if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
-                                    return Ok(HeaderLineSpan { colon: cpos, line_end: pos });
+                                if pos + 1 < len
+                                    && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
+                                {
+                                    return Ok(HeaderLineSpan {
+                                        colon: cpos,
+                                        line_end: pos,
+                                    });
                                 }
                                 return Err(RequestError::MalformedHeader);
                             }
@@ -210,7 +220,7 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                         }
 
                         // Check no NUL/LF in value portion of this chunk
-                        let after_colon = !((1u32 << (colon_bit + 1).min(31)) - 1);
+                        let after_colon = !((1u32 << (colon_bit + 1)) - 1);
                         if ((nul_mask | lf_mask) & after_colon) != 0 {
                             return Err(RequestError::MalformedHeader);
                         }
@@ -235,13 +245,16 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                         let cr_bit = cr_mask.trailing_zeros();
                         let pos = i + cr_bit as usize;
 
-                        let before_mask = (1u32 << cr_bit.min(31)) - 1;
+                        let before_mask = (1u32 << cr_bit) - 1;
                         if ((nul_mask | lf_mask) & before_mask) != 0 {
                             return Err(RequestError::MalformedHeader);
                         }
 
                         if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
-                            return Ok(HeaderLineSpan { colon: colon_pos.unwrap_unchecked(), line_end: pos });
+                            return Ok(HeaderLineSpan {
+                                colon: colon_pos.unwrap_unchecked(),
+                                line_end: pos,
+                            });
                         }
                         return Err(RequestError::MalformedHeader);
                     }
@@ -259,9 +272,44 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
         }
     }
 
+    // wasm32 simd128 has u8x16_bitmask (equivalent to _mm_movemask_epi8),
+    // so a wasm SIMD port would mirror the SSE2 path above. NEON lacks a
+    // movemask equivalent, making the bitmask manipulation impractical —
+    // the scalar path handles it well.
     #[cfg(not(target_arch = "x86_64"))]
     {
         scan_header_line_scalar(buf, 0, None)
+    }
+}
+
+/// Error from [`Request::read`], preserving how many bytes were read
+/// into the buffer before the failure. This allows callers to recover
+/// partial data (e.g. for logging or connection reuse).
+#[derive(Debug)]
+pub struct ReadError {
+    /// The underlying parse or I/O error.
+    pub error: RequestError,
+    /// Number of bytes written into the buffer before the error.
+    /// The buffer contents `buf[..bytes_read]` are valid but may
+    /// represent an incomplete or malformed request.
+    pub bytes_read: usize,
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
+impl From<ReadError> for io::Error {
+    fn from(e: ReadError) -> Self {
+        e.error.into()
     }
 }
 
@@ -414,24 +462,39 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     ///
     /// # Errors
     ///
-    /// Returns `RequestError` if the reader closes prematurely, headers exceed
-    /// `BUF_SIZE`, or the request is malformed.
+    /// Returns [`ReadError`] which contains both the underlying
+    /// [`RequestError`] and the number of bytes already read into `buf`.
+    /// This allows callers to inspect partial data for logging or to
+    /// reuse the connection after draining bad input.
     pub fn read<const BUF_SIZE: usize>(
-        reader: impl Read,
+        mut reader: impl Read,
         buf: &'buf mut [u8; BUF_SIZE],
-    ) -> Result<ReadRequest<'buf, MAX_HDRS>, RequestError> {
+    ) -> Result<ReadRequest<'buf, MAX_HDRS>, ReadError> {
         let mut filled = 0;
-        let mut reader = reader;
 
         let header_end = loop {
             if filled >= BUF_SIZE {
-                return Err(RequestError::HeadersTooLarge);
+                return Err(ReadError {
+                    error: RequestError::HeadersTooLarge,
+                    bytes_read: filled,
+                });
             }
 
-            let n = reader.read(&mut buf[filled..])?;
-            if n == 0 {
-                return Err(RequestError::ConnectionClosed);
-            }
+            let n = match reader.read(&mut buf[filled..]) {
+                Ok(0) => {
+                    return Err(ReadError {
+                        error: RequestError::ConnectionClosed,
+                        bytes_read: filled,
+                    });
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    return Err(ReadError {
+                        error: RequestError::Io(e),
+                        bytes_read: filled,
+                    });
+                }
+            };
             filled += n;
 
             let search_start = filled.saturating_sub(n + 3);
@@ -440,7 +503,10 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             }
         };
 
-        let request = Self::parse(&buf[..header_end])?;
+        let request = Self::parse(&buf[..header_end]).map_err(|error| ReadError {
+            error,
+            bytes_read: filled,
+        })?;
         Ok(ReadRequest {
             request,
             body_offset: header_end,
@@ -488,9 +554,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         // A leading space would indicate a double-space in the request line
         // (e.g. "GET  /path"), which causes path interpretation differences
         // between parsers — a classic routing-level security issue.
-        if path.is_empty()
-            || path[0] == HttpChar::Space
-            || path[path.len() - 1] == HttpChar::Space
+        if path.is_empty() || path[0] == HttpChar::Space || path[path.len() - 1] == HttpChar::Space
         {
             return Err(RequestError::MalformedRequestTarget);
         }
@@ -579,8 +643,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         }
 
         // RFC 7230 §5.4: HTTP/1.1 requests MUST include exactly one Host header.
-        if matches!(version, HttpVersion::Http11)
-            && known[RequestHeader::Host as usize] == u8::MAX
+        if matches!(version, HttpVersion::Http11) && known[RequestHeader::Host as usize] == u8::MAX
         {
             return Err(RequestError::MissingHostHeader);
         }
@@ -697,7 +760,8 @@ mod tests {
 
     #[test]
     fn header_value_with_colon() {
-        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Url: http://example.com:8080/path\r\n\r\n";
+        let raw =
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Url: http://example.com:8080/path\r\n\r\n";
         let req: Request = Request::parse(raw).unwrap();
         assert_eq!(
             req.header("X-Url"),
@@ -722,7 +786,8 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_content_length() {
-        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n";
+        let raw =
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
         assert!(matches!(err, RequestError::DuplicateHeader));
     }
@@ -841,13 +906,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_methods() {
-        for method in [
-            b"POST" as &[u8],
-            b"PUT",
-            b"DELETE",
-            b"PATCH",
-            b"OPTIONS",
-        ] {
+        for method in [b"POST" as &[u8], b"PUT", b"DELETE", b"PATCH", b"OPTIONS"] {
             let raw = [method, b" /path HTTP/1.1\r\n\r\n"].concat();
             let err = Request::<DEFAULT_MAX_HEADERS>::parse(&raw).unwrap_err();
             assert!(matches!(err, RequestError::UnsupportedMethod));
@@ -1065,7 +1124,8 @@ mod tests {
         let mut cursor = std::io::Cursor::new(b"" as &[u8]);
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
         let err = Request::<DEFAULT_MAX_HEADERS>::read(&mut cursor, &mut buf).unwrap_err();
-        assert!(matches!(err, RequestError::ConnectionClosed));
+        assert!(matches!(err.error, RequestError::ConnectionClosed));
+        assert_eq!(err.bytes_read, 0);
     }
 
     #[test]
@@ -1074,7 +1134,8 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&data[..]);
         let mut buf = [0u8; 32];
         let err = Request::<DEFAULT_MAX_HEADERS>::read(&mut cursor, &mut buf).unwrap_err();
-        assert!(matches!(err, RequestError::HeadersTooLarge));
+        assert!(matches!(err.error, RequestError::HeadersTooLarge));
+        assert_eq!(err.bytes_read, 32);
     }
 
     // -----------------------------------------------------------------------

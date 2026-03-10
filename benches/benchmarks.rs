@@ -20,15 +20,15 @@ fn bench_parse_headers(c: &mut Criterion) {
     // Typical HTMX request with several headers
     group.bench_function("htmx_request", |b| {
         let raw = b"GET /about HTTP/1.1\r\n\
-            Host: localhost:8080\r\n\
-            Accept: text/html\r\n\
-            HX-Request: true\r\n\
-            HX-Target: #content\r\n\
-            HX-Current-URL: http://localhost:8080/\r\n\
-            User-Agent: Mozilla/5.0\r\n\
-            Accept-Language: en-US,en;q=0.9\r\n\
-            Connection: keep-alive\r\n\
-            \r\n";
+Host: localhost:8080\r\n\
+Accept: text/html\r\n\
+HX-Request: true\r\n\
+HX-Target: #content\r\n\
+HX-Current-URL: http://localhost:8080/\r\n\
+User-Agent: Mozilla/5.0\r\n\
+Accept-Language: en-US,en;q=0.9\r\n\
+Connection: keep-alive\r\n\
+\r\n";
         b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
     });
 
@@ -57,15 +57,15 @@ fn bench_header_lookup(c: &mut Criterion) {
     let mut group = c.benchmark_group("header_lookup");
 
     let raw = b"GET / HTTP/1.1\r\n\
-        Host: localhost:8080\r\n\
-        Accept: text/html\r\n\
-        HX-Request: true\r\n\
-        HX-History-Restore-Request: false\r\n\
-        User-Agent: Mozilla/5.0\r\n\
-        Accept-Language: en-US\r\n\
-        Cache-Control: no-cache\r\n\
-        Connection: keep-alive\r\n\
-        \r\n";
+Host: localhost:8080\r\n\
+Accept: text/html\r\n\
+HX-Request: true\r\n\
+HX-History-Restore-Request: false\r\n\
+User-Agent: Mozilla/5.0\r\n\
+Accept-Language: en-US\r\n\
+Cache-Control: no-cache\r\n\
+Connection: keep-alive\r\n\
+\r\n";
     let req: Request = Request::parse(raw).unwrap();
 
     // First header (best case)
@@ -193,9 +193,8 @@ fn bench_response_write_complex(c: &mut Criterion) {
                 .unwrap();
             for i in 0..8 {
                 // Pre-formatted to avoid alloc in the loop
-                static CUSTOM: [&[u8]; 8] = [
-                    b"v0", b"v1", b"v2", b"v3", b"v4", b"v5", b"v6", b"v7",
-                ];
+                static CUSTOM: [&[u8]; 8] =
+                    [b"v0", b"v1", b"v2", b"v3", b"v4", b"v5", b"v6", b"v7"];
                 static NAMES: [&str; 8] = [
                     "X-Custom-0",
                     "X-Custom-1",
