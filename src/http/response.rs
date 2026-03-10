@@ -1,100 +1,380 @@
-use std::io::{self, Write};
-use std::net::TcpStream;
+use std::io::{self, Read, Write};
 
-use super::{ResponseHeader, StatusCode};
+use super::StatusCode;
 
-/// Write an HTML response with the given status and body.
+/// Default maximum number of response headers.
+pub const DEFAULT_MAX_RESPONSE_HEADERS: usize = 16;
+
+/// Maximum byte size for the serialized status line + headers.
+/// Body is written separately and is not subject to this limit.
+const MAX_HEAD_SIZE: usize = 2048;
+
+/// An HTTP response builder (status + headers only, no body).
 ///
-/// # Errors
+/// The body is passed directly to the write method that needs it,
+/// keeping the struct free of body lifetime concerns.
 ///
-/// Returns `io::Error` if writing to the stream fails.
-pub fn write_html(stream: &mut TcpStream, status: StatusCode, body: &str) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(256 + body.len());
-    write!(
-        buf,
-        "HTTP/1.1 {} {}\r\n\
-         {}: text/html; charset=utf-8\r\n\
-         {}: {}\r\n\
-         {}: no-cache\r\n\
-         {}: close\r\n\
-         \r\n",
-        status.code(),
-        status.reason(),
-        ResponseHeader::ContentType.as_str(),
-        ResponseHeader::ContentLength.as_str(),
-        body.len(),
-        ResponseHeader::CacheControl.as_str(),
-        ResponseHeader::Connection.as_str(),
-    )?;
-    buf.extend_from_slice(body.as_bytes());
-    stream.write_all(&buf)?;
-    stream.flush()
+/// The const generic `MAX_HDRS` controls header capacity
+/// (default [`DEFAULT_MAX_RESPONSE_HEADERS`]).
+///
+/// # Writing modes
+///
+/// - [`write`](Self::write) — headers + in-memory body (`&[u8]`)
+/// - [`write_streaming`](Self::write_streaming) — headers + body from a reader
+/// - [`write_headers_to`](Self::write_headers_to) — headers only, caller writes body
+///
+/// # Examples
+///
+/// In-memory body:
+///
+/// ```
+/// use xocomil::http::{StatusCode, ResponseHeader};
+/// use xocomil::http::response::Response;
+///
+/// let mut output = Vec::new();
+/// Response::<16>::new(StatusCode::Ok)
+///     .header(ResponseHeader::ContentType.as_str(), "text/html")
+///     .write(&mut output, b"<h1>Hello</h1>")
+///     .unwrap();
+/// ```
+///
+/// Streaming from a reader:
+///
+/// ```
+/// use xocomil::http::{StatusCode, ResponseHeader};
+/// use xocomil::http::response::Response;
+///
+/// let body_data = b"file contents here";
+/// let mut reader = &body_data[..];
+/// let mut output = Vec::new();
+///
+/// Response::<16>::new(StatusCode::Ok)
+///     .header(ResponseHeader::ContentType.as_str(), "application/octet-stream")
+///     .header(ResponseHeader::ContentLength.as_str(), "18")
+///     .write_streaming(&mut output, &mut reader)
+///     .unwrap();
+/// ```
+///
+/// Headers only (manual body writing):
+///
+/// ```
+/// use std::io::Write;
+/// use xocomil::http::{StatusCode, ResponseHeader};
+/// use xocomil::http::response::Response;
+///
+/// let mut output = Vec::new();
+/// Response::<16>::new(StatusCode::Ok)
+///     .header(ResponseHeader::ContentType.as_str(), "text/plain")
+///     .write_headers_to(&mut output)
+///     .unwrap();
+///
+/// // Write body manually
+/// output.write_all(b"streamed content").unwrap();
+/// ```
+#[must_use]
+pub struct Response<'a, const MAX_HDRS: usize = DEFAULT_MAX_RESPONSE_HEADERS> {
+    status: StatusCode,
+    headers: [(&'a str, &'a str); MAX_HDRS],
+    header_count: usize,
 }
 
-/// Write a 200 OK HTML response.
-///
-/// # Errors
-///
-/// Returns `io::Error` if writing to the stream fails.
-pub fn ok(stream: &mut TcpStream, body: &str) -> io::Result<()> {
-    write_html(stream, StatusCode::Ok, body)
+impl<'a, const MAX_HDRS: usize> Response<'a, MAX_HDRS> {
+    /// Create a new response with the given status code.
+    pub const fn new(status: StatusCode) -> Self {
+        Self {
+            status,
+            headers: [("", ""); MAX_HDRS],
+            header_count: 0,
+        }
+    }
+
+    /// Add a header to the response.
+    ///
+    /// Use `ResponseHeader::ContentType.as_str()` for type-safe header
+    /// names, or pass a raw `&str`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of headers exceeds `MAX_HDRS`.
+    pub fn header(mut self, name: &'a str, value: &'a str) -> Self {
+        assert!(
+            self.header_count < MAX_HDRS,
+            "response header capacity ({MAX_HDRS}) exceeded"
+        );
+        self.headers[self.header_count] = (name, value);
+        self.header_count += 1;
+        self
+    }
+
+    /// Write only the status line and headers to the writer.
+    ///
+    /// After calling this, the caller is responsible for writing the body
+    /// and flushing. This enables streaming bodies from files, iterators,
+    /// or any other source without buffering the entire response in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::Error` if writing fails or headers exceed the
+    /// internal stack buffer limit.
+    pub fn write_headers_to(&self, writer: &mut impl Write) -> io::Result<()> {
+        let mut hdr_buf = [0u8; MAX_HEAD_SIZE];
+        let mut pos = 0;
+
+        // Status line
+        pos += write_to_buf(
+            &mut hdr_buf[pos..],
+            format_args!(
+                "HTTP/1.1 {} {}\r\n",
+                self.status.code(),
+                self.status.reason()
+            ),
+        )?;
+
+        // Headers
+        for i in 0..self.header_count {
+            let (name, value) = self.headers[i];
+            pos += write_to_buf(
+                &mut hdr_buf[pos..],
+                format_args!("{name}: {value}\r\n"),
+            )?;
+        }
+
+        // End of headers
+        pos += write_to_buf(&mut hdr_buf[pos..], format_args!("\r\n"))?;
+
+        writer.write_all(&hdr_buf[..pos])
+    }
+
+    /// Write the full response (headers + in-memory body).
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::Error` if writing to the writer fails.
+    pub fn write(self, writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
+        self.write_headers_to(writer)?;
+        if !body.is_empty() {
+            writer.write_all(body)?;
+        }
+        writer.flush()
+    }
+
+    /// Write headers, then stream the body from a reader.
+    ///
+    /// The caller must set `Content-Length` (or use chunked encoding)
+    /// before calling this — the response doesn't infer it from the reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns `io::Error` if writing or reading fails.
+    pub fn write_streaming(
+        self,
+        writer: &mut impl Write,
+        body: &mut impl Read,
+    ) -> io::Result<()> {
+        self.write_headers_to(writer)?;
+        io::copy(body, writer)?;
+        writer.flush()
+    }
 }
 
-/// Write a 404 Not Found HTML response.
-///
-/// # Errors
-///
-/// Returns `io::Error` if writing to the stream fails.
-pub fn not_found(stream: &mut TcpStream, body: &str) -> io::Result<()> {
-    write_html(stream, StatusCode::NotFound, body)
+/// Write formatted args into a byte slice, returning bytes written.
+fn write_to_buf(buf: &mut [u8], args: std::fmt::Arguments<'_>) -> io::Result<usize> {
+    let mut cursor = io::Cursor::new(buf);
+    write!(cursor, "{args}")?;
+    // Cursor position can't exceed the slice length, which fits in usize.
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(cursor.position() as usize)
 }
 
-/// Write a static asset response with aggressive caching.
-///
-/// # Errors
-///
-/// Returns `io::Error` if writing to the stream fails.
-pub fn asset(stream: &mut TcpStream, body: &[u8], mime: &str) -> io::Result<()> {
-    let mut buf = Vec::with_capacity(256 + body.len());
-    write!(
-        buf,
-        "HTTP/1.1 {} {}\r\n\
-         {}: {mime}\r\n\
-         {}: {}\r\n\
-         {}: public, max-age=31536000, immutable\r\n\
-         {}: close\r\n\
-         \r\n",
-        StatusCode::Ok.code(),
-        StatusCode::Ok.reason(),
-        ResponseHeader::ContentType.as_str(),
-        ResponseHeader::ContentLength.as_str(),
-        body.len(),
-        ResponseHeader::CacheControl.as_str(),
-        ResponseHeader::Connection.as_str(),
-    )?;
-    buf.extend_from_slice(body);
-    stream.write_all(&buf)?;
-    stream.flush()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::ResponseHeader;
 
-/// Write a 405 Method Not Allowed response.
-///
-/// # Errors
-///
-/// Returns `io::Error` if writing to the stream fails.
-pub fn method_not_allowed(stream: &mut TcpStream) -> io::Result<()> {
-    write_html(
-        stream,
-        StatusCode::MethodNotAllowed,
-        "<h1>405 Method Not Allowed</h1>",
-    )
-}
+    /// Helper: write response with body to a Vec and return as String.
+    fn render(response: Response, body: &str) -> String {
+        let mut out = Vec::new();
+        response.write(&mut out, body.as_bytes()).unwrap();
+        String::from_utf8(out).unwrap()
+    }
 
-/// Write a 503 Service Unavailable response.
-///
-/// # Errors
-///
-/// Returns `io::Error` if writing to the stream fails.
-pub fn service_unavailable(stream: &mut TcpStream) -> io::Result<()> {
-    write_html(stream, StatusCode::ServiceUnavailable, "")
+    /// Helper: write response with no body.
+    fn render_empty(response: Response) -> String {
+        render(response, "")
+    }
+
+    // -----------------------------------------------------------------------
+    // write (headers + in-memory body)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn basic_200_response() {
+        let resp = render(
+            Response::new(StatusCode::Ok)
+                .header("Content-Type", "text/plain"),
+            "hello",
+        );
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("Content-Type: text/plain\r\n"));
+        assert!(resp.contains("\r\n\r\nhello"));
+    }
+
+    #[test]
+    fn basic_404_response() {
+        let resp = render(
+            Response::new(StatusCode::NotFound),
+            "not found",
+        );
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert!(resp.ends_with("not found"));
+    }
+
+    #[test]
+    fn response_with_no_body() {
+        let resp = render_empty(Response::new(StatusCode::Ok));
+        assert!(resp.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn response_with_binary_body() {
+        let body = &[0u8, 1, 2, 255, 254, 253];
+        let mut out = Vec::new();
+        Response::<16>::new(StatusCode::Ok)
+            .write(&mut out, body)
+            .unwrap();
+        assert!(out.ends_with(body));
+    }
+
+    #[test]
+    fn multiple_headers() {
+        let resp = render(
+            Response::new(StatusCode::Ok)
+                .header("Content-Type", "text/html")
+                .header("Cache-Control", "no-cache")
+                .header("X-Custom", "value"),
+            "",
+        );
+        assert!(resp.contains("Content-Type: text/html\r\n"));
+        assert!(resp.contains("Cache-Control: no-cache\r\n"));
+        assert!(resp.contains("X-Custom: value\r\n"));
+    }
+
+    #[test]
+    fn typed_response_headers() {
+        let resp = render(
+            Response::new(StatusCode::Ok)
+                .header(ResponseHeader::ContentType.as_str(), "text/html")
+                .header(ResponseHeader::CacheControl.as_str(), "no-store")
+                .header(ResponseHeader::Connection.as_str(), "close"),
+            "",
+        );
+        assert!(resp.contains("Content-Type: text/html\r\n"));
+        assert!(resp.contains("Cache-Control: no-store\r\n"));
+        assert!(resp.contains("Connection: close\r\n"));
+    }
+
+    #[test]
+    fn all_status_codes() {
+        for (status, expected) in [
+            (StatusCode::Ok, "200 OK"),
+            (StatusCode::NotFound, "404 Not Found"),
+            (StatusCode::MethodNotAllowed, "405 Method Not Allowed"),
+            (StatusCode::ServiceUnavailable, "503 Service Unavailable"),
+        ] {
+            let resp = render_empty(Response::new(status));
+            assert!(
+                resp.starts_with(&format!("HTTP/1.1 {expected}\r\n")),
+                "expected {expected}, got: {resp}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // write_headers_to (headers only)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn write_headers_only() {
+        let mut out = Vec::new();
+        Response::<16>::new(StatusCode::Ok)
+            .header("Content-Type", "text/plain")
+            .write_headers_to(&mut out)
+            .unwrap();
+        let headers = String::from_utf8(out).unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(headers.contains("Content-Type: text/plain\r\n"));
+        assert!(headers.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn write_headers_then_manual_body() {
+        let mut out = Vec::new();
+        Response::<16>::new(StatusCode::Ok)
+            .header("Content-Type", "text/plain")
+            .write_headers_to(&mut out)
+            .unwrap();
+        out.extend_from_slice(b"manual body");
+
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.ends_with("manual body"));
+    }
+
+    // -----------------------------------------------------------------------
+    // write_streaming (headers + reader body)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn write_streaming_from_reader() {
+        let body = b"streamed content";
+        let mut reader = &body[..];
+        let mut out = Vec::new();
+
+        Response::<16>::new(StatusCode::Ok)
+            .header("Content-Type", "application/octet-stream")
+            .write_streaming(&mut out, &mut reader)
+            .unwrap();
+
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.ends_with("streamed content"));
+    }
+
+    #[test]
+    fn write_streaming_empty_reader() {
+        let mut reader = std::io::empty();
+        let mut out = Vec::new();
+
+        Response::<16>::new(StatusCode::Ok)
+            .write_streaming(&mut out, &mut reader)
+            .unwrap();
+
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.ends_with("\r\n\r\n"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Const generic MAX_HDRS
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn custom_small_response_capacity() {
+        let mut out = Vec::new();
+        Response::<2>::new(StatusCode::Ok)
+            .header("A", "1")
+            .header("B", "2")
+            .write(&mut out, b"")
+            .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("A: 1\r\n"));
+        assert!(s.contains("B: 2\r\n"));
+    }
+
+    #[test]
+    #[should_panic(expected = "response header capacity (2) exceeded")]
+    fn exceeding_header_capacity_panics() {
+        let _: Response<'_, 2> = Response::new(StatusCode::Ok)
+            .header("A", "1")
+            .header("B", "2")
+            .header("C", "3"); // should panic
+    }
 }

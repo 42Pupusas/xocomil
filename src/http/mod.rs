@@ -1,26 +1,53 @@
+//! HTTP request parsing and response writing primitives.
+//!
+//! This module provides:
+//! - [`RequestHeader`] / [`ResponseHeader`] — type-safe header name enums
+//! - [`HeaderName`] — trait for generic header name lookup
+//! - [`StatusCode`] — HTTP status codes
+//! - [`request`] — zero-allocation request parsing
+//! - [`response`] — zero-allocation response writing
+
 pub mod request;
 pub mod response;
 
-/// Trait for types that can be used as a header name in lookups.
-/// Implemented for both `RequestHeader` (type-safe) and `&str` (dynamic).
+/// Trait for types that can be used as an HTTP header name.
+///
+/// Implemented for [`RequestHeader`], [`ResponseHeader`], and `&str`,
+/// enabling both type-safe and dynamic header lookups with zero overhead.
 pub trait HeaderName {
-    fn as_header_bytes(&self) -> &[u8];
+    fn as_header_str(&self) -> &str;
+
+    #[inline]
+    fn as_header_bytes(&self) -> &[u8] {
+        self.as_header_str().as_bytes()
+    }
 }
 
 impl HeaderName for &str {
     #[inline]
-    fn as_header_bytes(&self) -> &[u8] {
-        self.as_bytes()
+    fn as_header_str(&self) -> &str {
+        self
     }
 }
 
 impl HeaderName for RequestHeader {
     #[inline]
-    fn as_header_bytes(&self) -> &[u8] {
-        self.as_str().as_bytes()
+    fn as_header_str(&self) -> &str {
+        self.as_str()
     }
 }
 
+impl HeaderName for ResponseHeader {
+    #[inline]
+    fn as_header_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// Standard HTTP request header names.
+///
+/// Use with [`request::Request::header`] for type-safe, zero-cost lookups.
+/// Each variant maps to its canonical HTTP header string via [`as_str`](Self::as_str).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestHeader {
     Host,
@@ -68,12 +95,24 @@ impl RequestHeader {
     }
 }
 
+/// Standard HTTP response header names.
+///
+/// Use with [`response::Response::header`] via [`as_str`](Self::as_str),
+/// or pass raw `&str` for non-standard headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseHeader {
     ContentType,
     ContentLength,
     CacheControl,
     Connection,
+    Location,
+    SetCookie,
+    Vary,
+    ETag,
+    LastModified,
+    Allow,
+    Server,
+    AccessControlAllowOrigin,
 }
 
 impl ResponseHeader {
@@ -85,11 +124,20 @@ impl ResponseHeader {
             Self::ContentLength => "Content-Length",
             Self::CacheControl => "Cache-Control",
             Self::Connection => "Connection",
+            Self::Location => "Location",
+            Self::SetCookie => "Set-Cookie",
+            Self::Vary => "Vary",
+            Self::ETag => "ETag",
+            Self::LastModified => "Last-Modified",
+            Self::Allow => "Allow",
+            Self::Server => "Server",
+            Self::AccessControlAllowOrigin => "Access-Control-Allow-Origin",
         }
     }
 }
 
-#[derive(Clone, Copy)]
+/// HTTP response status codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusCode {
     Ok,
     NotFound,

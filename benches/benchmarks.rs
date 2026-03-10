@@ -1,6 +1,8 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 
-use xocomil::http::request::parse_headers;
+use xocomil::http::request::{self, parse_headers};
+
+type Request<'a> = request::Request<'a>;
 
 // ---------------------------------------------------------------------------
 // HTTP request parsing
@@ -12,7 +14,7 @@ fn bench_parse_headers(c: &mut Criterion) {
     // Minimal GET request
     group.bench_function("minimal_get", |b| {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        b.iter(|| parse_headers(black_box(raw)).unwrap());
+        b.iter(|| parse_headers::<32>(black_box(raw)).unwrap());
     });
 
     // Typical HTMX request with several headers
@@ -27,7 +29,7 @@ fn bench_parse_headers(c: &mut Criterion) {
             Accept-Language: en-US,en;q=0.9\r\n\
             Connection: keep-alive\r\n\
             \r\n";
-        b.iter(|| parse_headers(black_box(raw)).unwrap());
+        b.iter(|| parse_headers::<32>(black_box(raw)).unwrap());
     });
 
     // Request with many headers (stress test)
@@ -37,7 +39,7 @@ fn bench_parse_headers(c: &mut Criterion) {
             raw.extend_from_slice(format!("X-Header-{i}: value-{i}\r\n").as_bytes());
         }
         raw.extend_from_slice(b"\r\n");
-        b.iter(|| parse_headers(black_box(&raw)).unwrap());
+        b.iter(|| parse_headers::<32>(black_box(&raw)).unwrap());
     });
 
     // Long path
@@ -45,7 +47,7 @@ fn bench_parse_headers(c: &mut Criterion) {
         let path = "/articles/".to_string() + &"a".repeat(200);
         let raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let raw = raw.as_bytes();
-        b.iter(|| parse_headers(black_box(raw)).unwrap());
+        b.iter(|| parse_headers::<32>(black_box(raw)).unwrap());
     });
 
     group.finish();
@@ -64,7 +66,7 @@ fn bench_header_lookup(c: &mut Criterion) {
         Cache-Control: no-cache\r\n\
         Connection: keep-alive\r\n\
         \r\n";
-    let req = parse_headers(raw).unwrap();
+    let req: Request = parse_headers(raw).unwrap();
 
     // First header (best case)
     group.bench_function("first_header", |b| {
