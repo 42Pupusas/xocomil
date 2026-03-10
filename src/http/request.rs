@@ -17,6 +17,8 @@ pub enum RequestError {
     NoRequestLine,
     MalformedRequestLine,
     UnsupportedMethod,
+    UnsupportedHttpVersion,
+    TooManyHeaders,
     InvalidPathEncoding,
     OffsetOverflow,
 }
@@ -30,6 +32,8 @@ impl fmt::Display for RequestError {
             Self::NoRequestLine => write!(f, "no request line"),
             Self::MalformedRequestLine => write!(f, "malformed request line"),
             Self::UnsupportedMethod => write!(f, "unsupported method"),
+            Self::UnsupportedHttpVersion => write!(f, "unsupported HTTP version"),
+            Self::TooManyHeaders => write!(f, "too many headers"),
             Self::InvalidPathEncoding => write!(f, "invalid path encoding"),
             Self::OffsetOverflow => write!(f, "header offset exceeds u16 range"),
         }
@@ -212,6 +216,12 @@ pub fn parse_headers<const MAX_HDRS: usize>(
         return Err(RequestError::UnsupportedMethod);
     }
 
+    // Validate HTTP version
+    let version = &rest[second_space + 1..];
+    if version != b"HTTP/1.1" && version != b"HTTP/1.0" {
+        return Err(RequestError::UnsupportedHttpVersion);
+    }
+
     let path_start = first_space + 1;
     let path_end = path_start + second_space;
 
@@ -255,14 +265,14 @@ pub fn parse_headers<const MAX_HDRS: usize>(
 
             if std::str::from_utf8(&header_bytes[name_start..name_end]).is_ok()
                 && std::str::from_utf8(&header_bytes[value_start..value_end]).is_ok()
-                && (header_count as usize) < MAX_HDRS
-                && let (Ok(ns), Ok(ne), Ok(vs), Ok(ve)) = (
-                    off(name_start),
-                    off(name_end),
-                    off(value_start),
-                    off(value_end),
-                )
             {
+                if header_count as usize >= MAX_HDRS {
+                    return Err(RequestError::TooManyHeaders);
+                }
+                let ns = off(name_start)?;
+                let ne = off(name_end)?;
+                let vs = off(value_start)?;
+                let ve = off(value_end)?;
                 headers[header_count as usize] = (ns, ne, vs, ve);
                 header_count += 1;
             }
@@ -471,6 +481,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_http_version() {
+        let raw = b"GET / HTTP/2.0\r\nHost: localhost\r\n\r\n";
+        let err = parse_headers::<DEFAULT_MAX_HEADERS>(raw).unwrap_err();
+        assert!(matches!(err, RequestError::UnsupportedHttpVersion));
+    }
+
+    #[test]
+    fn rejects_non_http_protocol() {
+        let raw = b"GET / SMTP/1.0\r\nHost: localhost\r\n\r\n";
+        let err = parse_headers::<DEFAULT_MAX_HEADERS>(raw).unwrap_err();
+        assert!(matches!(err, RequestError::UnsupportedHttpVersion));
+    }
+
+    #[test]
+    fn accepts_http_1_0() {
+        let raw = b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n";
+        let req: Request = parse_headers(raw).unwrap();
+        assert_eq!(req.path(), "/");
+    }
+
+    #[test]
     fn rejects_invalid_utf8_path() {
         let mut raw = b"GET /".to_vec();
         raw.extend_from_slice(&[0xFF, 0xFE]); // invalid UTF-8
@@ -484,14 +515,19 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn custom_small_header_capacity() {
-        let raw = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+    fn custom_small_header_capacity_exact_fit() {
+        let raw = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n";
         let req: Request<'_, 2> = parse_headers(raw).unwrap();
-        // Only 2 headers stored, third is silently dropped
         assert_eq!(req.header_count(), 2);
         assert_eq!(req.header("A"), Some("1"));
         assert_eq!(req.header("B"), Some("2"));
-        assert_eq!(req.header("C"), None);
+    }
+
+    #[test]
+    fn too_many_headers_returns_error() {
+        let raw = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+        let err = parse_headers::<2>(raw).unwrap_err();
+        assert!(matches!(err, RequestError::TooManyHeaders));
     }
 
     #[test]
@@ -554,6 +590,8 @@ mod tests {
         assert_eq!(RequestError::NoRequestLine.to_string(), "no request line");
         assert_eq!(RequestError::MalformedRequestLine.to_string(), "malformed request line");
         assert_eq!(RequestError::UnsupportedMethod.to_string(), "unsupported method");
+        assert_eq!(RequestError::UnsupportedHttpVersion.to_string(), "unsupported HTTP version");
+        assert_eq!(RequestError::TooManyHeaders.to_string(), "too many headers");
         assert_eq!(RequestError::InvalidPathEncoding.to_string(), "invalid path encoding");
         assert_eq!(RequestError::OffsetOverflow.to_string(), "header offset exceeds u16 range");
     }
