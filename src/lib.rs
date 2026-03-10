@@ -16,13 +16,13 @@
 //! let raw = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";
 //! let req: Request = parse_headers(raw).unwrap();
 //!
-//! assert_eq!(req.path(), "/index.html");
+//! assert_eq!(req.path(), b"/index.html");
 //!
 //! // Type-safe header lookup (zero-cost, static dispatch)
-//! assert_eq!(req.header(RequestHeader::Host), Some("example.com"));
+//! assert_eq!(req.header(RequestHeader::Host), Some(&b"example.com"[..]));
 //!
-//! // Dynamic header lookup
-//! assert_eq!(req.header("Host"), Some("example.com"));
+//! // Convert to &str on demand
+//! assert_eq!(req.header_str("Host").unwrap(), Some("example.com"));
 //! ```
 //!
 //! ## Writing responses

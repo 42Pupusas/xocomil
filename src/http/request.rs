@@ -21,7 +21,6 @@ pub enum RequestError {
     UnsupportedHttpVersion,
     TooManyHeaders,
     InvalidEncoding,
-    OffsetOverflow,
 }
 
 impl fmt::Display for RequestError {
@@ -37,7 +36,6 @@ impl fmt::Display for RequestError {
             Self::UnsupportedHttpVersion => write!(f, "unsupported HTTP version"),
             Self::TooManyHeaders => write!(f, "too many headers"),
             Self::InvalidEncoding => write!(f, "invalid UTF-8 in request"),
-            Self::OffsetOverflow => write!(f, "header offset exceeds u16 range"),
         }
     }
 }
@@ -67,64 +65,79 @@ impl From<RequestError> for io::Error {
 }
 
 /// Parsed HTTP/1.1 request (headers only — body is NOT consumed).
-/// Zero-allocation: borrows directly from the caller's read buffer.
+/// Zero-copy: all slices borrow directly from the caller's buffer.
 ///
 /// The const generic `MAX_HDRS` controls the maximum number of headers
 /// stored. Defaults to [`DEFAULT_MAX_HEADERS`] (32).
 #[must_use]
 pub struct Request<'a, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
-    raw: &'a [u8],
-    path_range: (u16, u16),
-    headers: [(u16, u16, u16, u16); MAX_HDRS],
-    header_count: u16,
+    path: &'a [u8],
+    headers: [(&'a [u8], &'a [u8]); MAX_HDRS],
+    header_count: usize,
 }
 
 impl<const MAX_HDRS: usize> std::fmt::Debug for Request<'_, MAX_HDRS> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Request")
-            .field("path", &self.path())
+            .field("path", &self.path_str())
             .field("header_count", &self.header_count)
             .finish()
     }
 }
 
 impl<'a, const MAX_HDRS: usize> Request<'a, MAX_HDRS> {
-    /// Returns the request path (e.g. `"/index.html"`).
-    ///
-    /// The entire buffer was validated as UTF-8 during parsing,
-    /// so this conversion is infallible.
+    /// Returns the request path as raw bytes.
     #[inline]
     #[must_use]
-    pub fn path(&self) -> &'a str {
-        let (s, e) = self.path_range;
-        // Safety: parse_headers validates the entire input as UTF-8 before
-        // storing any offsets, so every sub-slice is guaranteed valid.
-        unsafe { std::str::from_utf8_unchecked(&self.raw[s as usize..e as usize]) }
+    pub const fn path(&self) -> &'a [u8] {
+        self.path
+    }
+
+    /// Returns the request path as a UTF-8 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `std::str::Utf8Error` if the path is not valid UTF-8.
+    #[inline]
+    pub const fn path_str(&self) -> Result<&'a str, std::str::Utf8Error> {
+        std::str::from_utf8(self.path)
     }
 
     /// Look up a header value by name (case-insensitive).
+    /// Returns the raw bytes of the value.
     #[inline]
     #[allow(clippy::needless_pass_by_value)]
-    pub fn header(&self, name: impl HeaderName) -> Option<&'a str> {
+    pub fn header(&self, name: impl HeaderName) -> Option<&'a [u8]> {
         let name_bytes = name.as_header_bytes();
-        for i in 0..self.header_count as usize {
-            let (ns, ne, vs, ve) = self.headers[i];
-            let hdr_name = &self.raw[ns as usize..ne as usize];
+        for i in 0..self.header_count {
+            let (hdr_name, _) = self.headers[i];
             if hdr_name.eq_ignore_ascii_case(name_bytes) {
-                // Safety: parse_headers validates the entire input as UTF-8.
-                return Some(unsafe {
-                    std::str::from_utf8_unchecked(&self.raw[vs as usize..ve as usize])
-                });
+                return Some(self.headers[i].1);
             }
         }
         None
+    }
+
+    /// Look up a header value by name (case-insensitive) as a UTF-8 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `std::str::Utf8Error` if the header value is not valid UTF-8.
+    #[inline]
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn header_str(
+        &self,
+        name: impl HeaderName,
+    ) -> Result<Option<&'a str>, std::str::Utf8Error> {
+        self.header(name)
+            .map_or(Ok(None), |v| std::str::from_utf8(v).map(Some))
     }
 
     /// Returns the number of parsed headers.
     #[inline]
     #[must_use]
     pub const fn header_count(&self) -> usize {
-        self.header_count as usize
+        self.header_count
     }
 }
 
@@ -142,13 +155,6 @@ pub fn read_request<'a, const BUF_SIZE: usize, const MAX_HDRS: usize>(
     reader: &mut impl Read,
     buf: &'a mut [u8; BUF_SIZE],
 ) -> Result<Request<'a, MAX_HDRS>, RequestError> {
-    const {
-        assert!(
-            BUF_SIZE <= u16::MAX as usize,
-            "buffer size must fit in u16 offsets"
-        );
-    }
-
     let mut filled = 0;
 
     let header_end = loop {
@@ -302,34 +308,20 @@ fn find_crlf(buf: &[u8], start: usize) -> Option<usize> {
     }
 }
 
-#[inline]
-fn off(n: usize) -> Result<u16, RequestError> {
-    u16::try_from(n).map_err(|_| RequestError::OffsetOverflow)
-}
-
 /// Parse raw HTTP header bytes into a `Request`.
 ///
-/// The input **must** contain the `\r\n\r\n` header terminator and be valid
-/// UTF-8. The const generic `MAX_HDRS` controls header capacity
-/// (default [`DEFAULT_MAX_HEADERS`], 32).
+/// The input **must** contain the `\r\n\r\n` header terminator.
+/// No UTF-8 validation is performed — all fields are returned as byte
+/// slices. Use [`Request::path_str`] / [`Request::header_str`] to
+/// convert to `&str` on demand.
 ///
 /// # Errors
 ///
 /// Returns `RequestError` if the request is malformed, the method is not
-/// GET, the bytes are not valid UTF-8, or the `\r\n\r\n` terminator is
-/// missing.
+/// GET, or the `\r\n\r\n` terminator is missing.
 pub fn parse_headers<const MAX_HDRS: usize>(
     header_bytes: &[u8],
 ) -> Result<Request<'_, MAX_HDRS>, RequestError> {
-    const { assert!(MAX_HDRS <= u16::MAX as usize, "MAX_HDRS must fit in u16") }
-
-    if header_bytes.len() > u16::MAX as usize {
-        return Err(RequestError::OffsetOverflow);
-    }
-
-    // Single UTF-8 validation pass — every sub-slice is then guaranteed valid.
-    std::str::from_utf8(header_bytes).map_err(|_| RequestError::InvalidEncoding)?;
-
     let line_end = find_crlf(header_bytes, 0).ok_or(RequestError::NoRequestLine)?;
 
     let request_line = &header_bytes[..line_end];
@@ -352,11 +344,10 @@ pub fn parse_headers<const MAX_HDRS: usize>(
         return Err(RequestError::UnsupportedHttpVersion);
     }
 
-    let path_start = first_space + 1;
-    let path_end = path_start + second_space;
+    let path = &request_line[first_space + 1..first_space + 1 + second_space];
 
-    let mut headers = [(0u16, 0u16, 0u16, 0u16); MAX_HDRS];
-    let mut header_count: u16 = 0;
+    let mut headers = [(&b""[..], &b""[..]); MAX_HDRS];
+    let mut header_count: usize = 0;
     let mut pos = line_end + 2;
     let mut found_end = false;
 
@@ -368,41 +359,33 @@ pub fn parse_headers<const MAX_HDRS: usize>(
         };
 
         if hdr_end == 0 {
-            // Empty line (\r\n\r\n) marks the end of headers.
             found_end = true;
             break;
         }
 
         let line = &remaining[..hdr_end];
         if let Some(colon) = find_byte(line, b':') {
-            let name_start = pos;
-            let name_end = pos + colon;
-            let value_raw_start = pos + colon + 1;
-            let value_end = pos + hdr_end;
+            let name = &remaining[..colon];
+            let value_raw = &remaining[colon + 1..hdr_end];
 
             // Trim leading OWS
-            let ws_skip = header_bytes[value_raw_start..value_end]
+            let value_start = value_raw
                 .iter()
                 .position(|&b| b != b' ' && b != b'\t')
-                .unwrap_or(0);
-            let value_start = value_raw_start + ws_skip;
+                .unwrap_or(value_raw.len());
 
             // Trim trailing OWS (RFC 7230 §3.2.6)
-            let value_end = value_start
-                + header_bytes[value_start..value_end]
-                    .iter()
-                    .rposition(|&b| b != b' ' && b != b'\t')
-                    .map_or(0, |p| p + 1);
+            let value_end = value_raw[value_start..]
+                .iter()
+                .rposition(|&b| b != b' ' && b != b'\t')
+                .map_or(value_start, |p| value_start + p + 1);
 
-            if header_count as usize >= MAX_HDRS {
+            let value = &value_raw[value_start..value_end];
+
+            if header_count >= MAX_HDRS {
                 return Err(RequestError::TooManyHeaders);
             }
-            headers[header_count as usize] = (
-                off(name_start)?,
-                off(name_end)?,
-                off(value_start)?,
-                off(value_end)?,
-            );
+            headers[header_count] = (name, value);
             header_count += 1;
         }
 
@@ -414,8 +397,7 @@ pub fn parse_headers<const MAX_HDRS: usize>(
     }
 
     Ok(Request {
-        raw: header_bytes,
-        path_range: (off(path_start)?, off(path_end)?),
+        path,
         headers,
         header_count,
     })
@@ -434,8 +416,8 @@ mod tests {
     fn parse_simple_get() {
         let raw = b"GET /some/path HTTP/1.1\r\nHost: localhost:8080\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.path(), "/some/path");
-        assert_eq!(req.header("Host"), Some("localhost:8080"));
+        assert_eq!(req.path(), b"/some/path");
+        assert_eq!(req.header("Host"), Some(&b"localhost:8080"[..]));
         assert_eq!(req.header_count(), 1);
     }
 
@@ -443,28 +425,28 @@ mod tests {
     fn parse_root_path() {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.path(), "/");
+        assert_eq!(req.path(), b"/");
     }
 
     #[test]
     fn parse_path_with_query_string() {
         let raw = b"GET /search?q=hello&lang=en HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.path(), "/search?q=hello&lang=en");
+        assert_eq!(req.path(), b"/search?q=hello&lang=en");
     }
 
     #[test]
     fn parse_path_with_fragment() {
         let raw = b"GET /page#section HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.path(), "/page#section");
+        assert_eq!(req.path(), b"/page#section");
     }
 
     #[test]
     fn parse_path_with_percent_encoding() {
         let raw = b"GET /hello%20world HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.path(), "/hello%20world");
+        assert_eq!(req.path(), b"/hello%20world");
     }
 
     #[test]
@@ -472,7 +454,7 @@ mod tests {
         let path = "/articles/".to_string() + &"a".repeat(500);
         let raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let req: Request = parse_headers(raw.as_bytes()).unwrap();
-        assert_eq!(req.path(), path);
+        assert_eq!(req.path(), path.as_bytes());
     }
 
     #[test]
@@ -484,9 +466,9 @@ mod tests {
                      \r\n";
         let req: Request = parse_headers(raw).unwrap();
         assert_eq!(req.header_count(), 3);
-        assert_eq!(req.header("Host"), Some("localhost"));
-        assert_eq!(req.header("Accept"), Some("text/html"));
-        assert_eq!(req.header("Connection"), Some("keep-alive"));
+        assert_eq!(req.header("Host"), Some(&b"localhost"[..]));
+        assert_eq!(req.header("Accept"), Some(&b"text/html"[..]));
+        assert_eq!(req.header("Connection"), Some(&b"keep-alive"[..]));
     }
 
     // -----------------------------------------------------------------------
@@ -497,17 +479,17 @@ mod tests {
     fn headers_case_insensitive() {
         let raw = b"GET / HTTP/1.1\r\nX-Custom: value\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header("x-custom"), Some("value"));
-        assert_eq!(req.header("X-CUSTOM"), Some("value"));
-        assert_eq!(req.header("X-Custom"), Some("value"));
+        assert_eq!(req.header("x-custom"), Some(&b"value"[..]));
+        assert_eq!(req.header("X-CUSTOM"), Some(&b"value"[..]));
+        assert_eq!(req.header("X-Custom"), Some(&b"value"[..]));
     }
 
     #[test]
     fn header_with_typed_enum() {
         let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: test/1.0\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header(RequestHeader::Host), Some("example.com"));
-        assert_eq!(req.header(RequestHeader::UserAgent), Some("test/1.0"));
+        assert_eq!(req.header(RequestHeader::Host), Some(&b"example.com"[..]));
+        assert_eq!(req.header(RequestHeader::UserAgent), Some(&b"test/1.0"[..]));
     }
 
     #[test]
@@ -522,15 +504,61 @@ mod tests {
     fn header_value_with_colon() {
         let raw = b"GET / HTTP/1.1\r\nX-Url: http://example.com:8080/path\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header("X-Url"), Some("http://example.com:8080/path"));
+        assert_eq!(
+            req.header("X-Url"),
+            Some(&b"http://example.com:8080/path"[..])
+        );
     }
 
     #[test]
     fn duplicate_headers_returns_first() {
         let raw = b"GET / HTTP/1.1\r\nX-Dup: first\r\nX-Dup: second\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header("X-Dup"), Some("first"));
+        assert_eq!(req.header("X-Dup"), Some(&b"first"[..]));
         assert_eq!(req.header_count(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // String helpers
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn path_str_valid_utf8() {
+        let raw = b"GET /hello HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let req: Request = parse_headers(raw).unwrap();
+        assert_eq!(req.path_str().unwrap(), "/hello");
+    }
+
+    #[test]
+    fn path_str_invalid_utf8() {
+        let mut raw = b"GET /".to_vec();
+        raw.extend_from_slice(&[0xFF, 0xFE]);
+        raw.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let req: Request = parse_headers(&raw).unwrap();
+        assert!(req.path_str().is_err());
+    }
+
+    #[test]
+    fn header_str_valid_utf8() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let req: Request = parse_headers(raw).unwrap();
+        assert_eq!(req.header_str("Host").unwrap(), Some("localhost"));
+    }
+
+    #[test]
+    fn header_str_missing() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let req: Request = parse_headers(raw).unwrap();
+        assert_eq!(req.header_str("X-Missing").unwrap(), None);
+    }
+
+    #[test]
+    fn header_str_invalid_utf8() {
+        let mut raw = b"GET / HTTP/1.1\r\nX-Bad: ".to_vec();
+        raw.extend_from_slice(&[0xFF, 0xFE]);
+        raw.extend_from_slice(b"\r\n\r\n");
+        let req: Request = parse_headers(&raw).unwrap();
+        assert!(req.header_str("X-Bad").is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -541,35 +569,35 @@ mod tests {
     fn trims_leading_whitespace_from_value() {
         let raw = b"GET / HTTP/1.1\r\nHost:   localhost\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header("Host"), Some("localhost"));
+        assert_eq!(req.header("Host"), Some(&b"localhost"[..]));
     }
 
     #[test]
     fn trims_trailing_whitespace_from_value() {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost   \r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header("Host"), Some("localhost"));
+        assert_eq!(req.header("Host"), Some(&b"localhost"[..]));
     }
 
     #[test]
     fn trims_both_leading_and_trailing_whitespace() {
         let raw = b"GET / HTTP/1.1\r\nHost: \t localhost \t \r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header("Host"), Some("localhost"));
+        assert_eq!(req.header("Host"), Some(&b"localhost"[..]));
     }
 
     #[test]
     fn header_with_empty_value_after_colon() {
         let raw = b"GET / HTTP/1.1\r\nX-Empty:\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header("X-Empty"), Some(""));
+        assert_eq!(req.header("X-Empty"), Some(&b""[..]));
     }
 
     #[test]
     fn header_with_only_whitespace_value() {
         let raw = b"GET / HTTP/1.1\r\nX-Blank:   \r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.header("X-Blank"), Some(""));
+        assert_eq!(req.header("X-Blank"), Some(&b""[..]));
     }
 
     // -----------------------------------------------------------------------
@@ -634,29 +662,21 @@ mod tests {
     fn accepts_http_1_0() {
         let raw = b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n";
         let req: Request = parse_headers(raw).unwrap();
-        assert_eq!(req.path(), "/");
+        assert_eq!(req.path(), b"/");
     }
 
     #[test]
-    fn rejects_invalid_utf8_anywhere() {
-        // Invalid UTF-8 in path
+    fn binary_path_parses_successfully() {
         let mut raw = b"GET /".to_vec();
         raw.extend_from_slice(&[0xFF, 0xFE]);
         raw.extend_from_slice(b" HTTP/1.1\r\n\r\n");
-        let err = parse_headers::<DEFAULT_MAX_HEADERS>(&raw).unwrap_err();
-        assert!(matches!(err, RequestError::InvalidEncoding));
-
-        // Invalid UTF-8 in header value
-        let mut raw = b"GET / HTTP/1.1\r\nX-Bad: ".to_vec();
-        raw.extend_from_slice(&[0xFF, 0xFE]);
-        raw.extend_from_slice(b"\r\n\r\n");
-        let err = parse_headers::<DEFAULT_MAX_HEADERS>(&raw).unwrap_err();
-        assert!(matches!(err, RequestError::InvalidEncoding));
+        let req: Request = parse_headers(&raw).unwrap();
+        assert_eq!(&req.path()[..1], b"/");
+        assert!(req.path_str().is_err());
     }
 
     #[test]
     fn rejects_incomplete_headers() {
-        // No \r\n\r\n terminator
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n";
         let err = parse_headers::<DEFAULT_MAX_HEADERS>(raw).unwrap_err();
         assert!(matches!(err, RequestError::IncompleteHeaders));
@@ -671,8 +691,8 @@ mod tests {
         let raw = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n";
         let req: Request<'_, 2> = parse_headers(raw).unwrap();
         assert_eq!(req.header_count(), 2);
-        assert_eq!(req.header("A"), Some("1"));
-        assert_eq!(req.header("B"), Some("2"));
+        assert_eq!(req.header("A"), Some(&b"1"[..]));
+        assert_eq!(req.header("B"), Some(&b"2"[..]));
     }
 
     #[test]
@@ -691,8 +711,8 @@ mod tests {
         raw.extend_from_slice(b"\r\n");
         let req: Request<'_, 64> = parse_headers(&raw).unwrap();
         assert_eq!(req.header_count(), 64);
-        assert_eq!(req.header("X-H-0"), Some("v0"));
-        assert_eq!(req.header("X-H-63"), Some("v63"));
+        assert_eq!(req.header("X-H-0"), Some(&b"v0"[..]));
+        assert_eq!(req.header("X-H-63"), Some(&b"v63"[..]));
     }
 
     // -----------------------------------------------------------------------
@@ -705,8 +725,8 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&data[..]);
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
         let req: Request = read_request(&mut cursor, &mut buf).unwrap();
-        assert_eq!(req.path(), "/hello");
-        assert_eq!(req.header("Host"), Some("localhost"));
+        assert_eq!(req.path(), b"/hello");
+        assert_eq!(req.header("Host"), Some(&b"localhost"[..]));
     }
 
     #[test]
@@ -721,7 +741,6 @@ mod tests {
 
     #[test]
     fn read_request_headers_too_large() {
-        // Buffer of 32 bytes, but request is larger
         let data = b"GET /path HTTP/1.1\r\nHost: localhost:8080\r\n\r\n";
         let mut cursor = std::io::Cursor::new(&data[..]);
         let mut buf = [0u8; 32];
@@ -764,10 +783,6 @@ mod tests {
         assert_eq!(
             RequestError::InvalidEncoding.to_string(),
             "invalid UTF-8 in request"
-        );
-        assert_eq!(
-            RequestError::OffsetOverflow.to_string(),
-            "header offset exceeds u16 range"
         );
     }
 
