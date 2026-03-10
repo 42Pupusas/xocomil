@@ -10,11 +10,11 @@
 //! ## Parsing requests
 //!
 //! ```
-//! use xocomil::request::{parse_headers, Request};
+//! use xocomil::request::Request;
 //! use xocomil::headers::RequestHeader;
 //!
 //! let raw = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";
-//! let req: Request = parse_headers(raw).unwrap();
+//! let req: Request = Request::parse(raw).unwrap();
 //!
 //! assert_eq!(req.path(), b"/index.html");
 //!
@@ -43,6 +43,7 @@
 //! assert!(response.ends_with("hello"));
 //! ```
 
+pub(crate) mod bytes;
 pub mod headers;
 pub mod request;
 pub mod response;

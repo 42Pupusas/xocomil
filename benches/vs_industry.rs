@@ -3,9 +3,7 @@
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 
-use xocomil::request::{self, parse_headers};
-
-type Request<'a> = request::Request<'a>;
+use xocomil::request::Request;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -35,7 +33,7 @@ fn bench_parsing_minimal(c: &mut Criterion) {
     let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
     group.bench_function("ours", |b| {
-        b.iter(|| parse_headers::<32>(black_box(raw)).unwrap());
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
     });
 
     group.bench_function("httparse", |b| {
@@ -60,7 +58,7 @@ fn bench_parsing_htmx(c: &mut Criterion) {
         \r\n";
 
     group.bench_function("ours", |b| {
-        b.iter(|| parse_headers::<32>(black_box(raw)).unwrap());
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
     });
 
     group.bench_function("httparse", |b| {
@@ -80,7 +78,7 @@ fn bench_parsing_many_headers(c: &mut Criterion) {
     raw.extend_from_slice(b"\r\n");
 
     group.bench_function("ours", |b| {
-        b.iter(|| parse_headers::<32>(black_box(&raw)).unwrap());
+        b.iter(|| Request::<32>::parse(black_box(&raw)).unwrap());
     });
 
     group.bench_function("httparse", |b| {
@@ -112,7 +110,7 @@ fn bench_parsing_realistic_browser(c: &mut Criterion) {
         \r\n";
 
     group.bench_function("ours", |b| {
-        b.iter(|| parse_headers::<32>(black_box(raw)).unwrap());
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
     });
 
     group.bench_function("httparse", |b| {
@@ -141,7 +139,7 @@ fn bench_header_access(c: &mut Criterion) {
         \r\n";
 
     // Our parsed request
-    let our_req: Request = parse_headers(raw).unwrap();
+    let our_req: Request = Request::parse(raw).unwrap();
 
     // httparse parsed request
     let mut headers = [httparse::EMPTY_HEADER; 32];

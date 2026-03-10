@@ -1,13 +1,30 @@
 use std::io::{self, Read, Write};
 
-use crate::headers::{HeaderName, StatusCode};
+use crate::headers::{Header, HeaderName, StatusCode};
 
 /// Default maximum number of response headers.
 pub const DEFAULT_MAX_RESPONSE_HEADERS: usize = 16;
 
-/// Maximum byte size for the serialized status line + headers.
-/// Body is written separately and is not subject to this limit.
-const MAX_HEAD_SIZE: usize = 2048;
+/// Write a `u16` as ASCII decimal digits directly to a writer.
+#[inline]
+fn write_u16(writer: &mut impl Write, n: u16) -> io::Result<()> {
+    let mut tmp = [0u8; 5];
+    let mut v = n;
+    let len = if v == 0 {
+        tmp[0] = b'0';
+        1
+    } else {
+        let mut l = 0;
+        while v > 0 {
+            tmp[l] = b'0' + (v % 10) as u8;
+            v /= 10;
+            l += 1;
+        }
+        tmp[..l].reverse();
+        l
+    };
+    writer.write_all(&tmp[..len])
+}
 
 /// An HTTP response builder (status + headers only, no body).
 ///
@@ -74,7 +91,7 @@ const MAX_HEAD_SIZE: usize = 2048;
 #[must_use]
 pub struct Response<'resp, const MAX_HDRS: usize = DEFAULT_MAX_RESPONSE_HEADERS> {
     status: StatusCode,
-    headers: [(&'resp [u8], &'resp [u8]); MAX_HDRS],
+    headers: [Header<'resp>; MAX_HDRS],
     header_count: usize,
 }
 
@@ -83,7 +100,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     pub const fn new(status: StatusCode) -> Self {
         Self {
             status,
-            headers: [(b"", b""); MAX_HDRS],
+            headers: [Header::EMPTY; MAX_HDRS],
             header_count: 0,
         }
     }
@@ -103,7 +120,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
                 "response header capacity exceeded",
             ));
         }
-        self.headers[self.header_count] = (name.as_header_bytes(), value);
+        self.headers[self.header_count] = Header::new(name.as_header_bytes(), value);
         self.header_count += 1;
         Ok(self)
     }
@@ -114,34 +131,31 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     /// and flushing. This enables streaming bodies from files, iterators,
     /// or any other source without buffering the entire response in memory.
     ///
+    /// For best performance with unbuffered writers (e.g. raw `TcpStream`),
+    /// wrap them in a `BufWriter` before calling this.
+    ///
     /// # Errors
     ///
-    /// Returns `io::Error` if writing fails or headers exceed the
-    /// internal stack buffer limit.
+    /// Returns `io::Error` if writing fails.
     pub fn write_headers_to(&self, writer: &mut impl Write) -> io::Result<()> {
-        let mut hdr_buf = [0u8; MAX_HEAD_SIZE];
-        let mut pos = 0;
-
         // Status line: "HTTP/1.1 {code} {reason}\r\n"
-        pos = push(b"HTTP/1.1 ", &mut hdr_buf, pos)?;
-        pos = push_u16(self.status.code(), &mut hdr_buf, pos)?;
-        pos = push(b" ", &mut hdr_buf, pos)?;
-        pos = push(self.status.reason().as_bytes(), &mut hdr_buf, pos)?;
-        pos = push(b"\r\n", &mut hdr_buf, pos)?;
+        writer.write_all(b"HTTP/1.1 ")?;
+        write_u16(writer, self.status.code())?;
+        writer.write_all(b" ")?;
+        writer.write_all(self.status.reason().as_bytes())?;
+        writer.write_all(b"\r\n")?;
 
         // Headers
         for i in 0..self.header_count {
-            let (name, value) = self.headers[i];
-            pos = push(name, &mut hdr_buf, pos)?;
-            pos = push(b": ", &mut hdr_buf, pos)?;
-            pos = push(value, &mut hdr_buf, pos)?;
-            pos = push(b"\r\n", &mut hdr_buf, pos)?;
+            let hdr = &self.headers[i];
+            writer.write_all(hdr.name())?;
+            writer.write_all(b": ")?;
+            writer.write_all(hdr.value())?;
+            writer.write_all(b"\r\n")?;
         }
 
         // End of headers
-        pos = push(b"\r\n", &mut hdr_buf, pos)?;
-
-        writer.write_all(&hdr_buf[..pos])
+        writer.write_all(b"\r\n")
     }
 
     /// Write the full response (headers + in-memory body).
@@ -173,39 +187,6 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
         io::copy(body, writer)?;
         Ok(())
     }
-}
-
-/// Copy `src` into `buf` at `pos`, returning the new position.
-#[inline]
-fn push(src: &[u8], buf: &mut [u8], pos: usize) -> io::Result<usize> {
-    let end = pos + src.len();
-    if end > buf.len() {
-        return Err(io::Error::other("response head exceeds stack buffer"));
-    }
-    buf[pos..end].copy_from_slice(src);
-    Ok(end)
-}
-
-/// Write a `u16` as 1–5 ASCII decimal digits into `buf` at `pos`.
-#[inline]
-fn push_u16(n: u16, buf: &mut [u8], pos: usize) -> io::Result<usize> {
-    // HTTP status codes are always 3 digits, but keep this general.
-    let mut tmp = [0u8; 5];
-    let mut v = n;
-    let len = if v == 0 {
-        tmp[0] = b'0';
-        1
-    } else {
-        let mut l = 0;
-        while v > 0 {
-            tmp[l] = b'0' + (v % 10) as u8;
-            v /= 10;
-            l += 1;
-        }
-        tmp[..l].reverse();
-        l
-    };
-    push(&tmp[..len], buf, pos)
 }
 
 #[cfg(test)]

@@ -46,16 +46,153 @@ impl<'name> HeaderName<'name> for &'name [u8] {
 impl<'name> HeaderName<'name> for RequestHeader {
     #[inline]
     fn as_header_bytes(self) -> &'name [u8] {
-        self.as_str().as_bytes()
+        self.as_bytes()
     }
 }
 
 impl<'name> HeaderName<'name> for ResponseHeader {
     #[inline]
     fn as_header_bytes(self) -> &'name [u8] {
-        self.as_str().as_bytes()
+        self.as_bytes()
     }
 }
+
+// ---------------------------------------------------------------------------
+// Header (name-value pair)
+// ---------------------------------------------------------------------------
+
+/// A single HTTP header: a name-value pair of byte slices.
+///
+/// This is the zero-copy representation used by both [`crate::request::Request`]
+/// and [`crate::response::Response`]. Both fields borrow from the
+/// underlying buffer.
+#[derive(Clone, Copy)]
+pub struct Header<'a> {
+    name: &'a [u8],
+    value: &'a [u8],
+}
+
+impl<'a> Header<'a> {
+    /// Sentinel value used to fill unused header slots in fixed-size arrays.
+    pub(crate) const EMPTY: Self = Self {
+        name: b"",
+        value: b"",
+    };
+
+    /// Create a new header from raw byte slices.
+    #[inline]
+    pub(crate) const fn new(name: &'a [u8], value: &'a [u8]) -> Self {
+        Self { name, value }
+    }
+
+    /// The header name as raw bytes.
+    #[inline]
+    #[must_use]
+    pub const fn name(&self) -> &'a [u8] {
+        self.name
+    }
+
+    /// The header value as raw bytes.
+    #[inline]
+    #[must_use]
+    pub const fn value(&self) -> &'a [u8] {
+        self.value
+    }
+
+    /// The header name as a UTF-8 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Utf8Error` if the name is not valid UTF-8.
+    #[inline]
+    pub const fn name_str(&self) -> Result<&'a str, std::str::Utf8Error> {
+        std::str::from_utf8(self.name)
+    }
+
+    /// The header value as a UTF-8 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Utf8Error` if the value is not valid UTF-8.
+    #[inline]
+    pub const fn value_str(&self) -> Result<&'a str, std::str::Utf8Error> {
+        std::str::from_utf8(self.value)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Method
+// ---------------------------------------------------------------------------
+
+/// HTTP request method.
+///
+/// Currently only GET is supported. The enum exists so that the type system
+/// enforces method validation at parse time — a `Method` value is proof that
+/// the raw bytes were a recognised method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    Get,
+}
+
+impl Method {
+    /// The method as its canonical HTTP string.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+        }
+    }
+
+    /// Try to parse a method from raw bytes.
+    #[inline]
+    pub(crate) const fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            b"GET" => Some(Self::Get),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HttpVersion
+// ---------------------------------------------------------------------------
+
+/// HTTP protocol version.
+///
+/// A parsed `HttpVersion` is proof that the request line contained a
+/// recognised version string. Only HTTP/1.0 and HTTP/1.1 are accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpVersion {
+    Http10,
+    Http11,
+}
+
+impl HttpVersion {
+    /// The version as its canonical HTTP string (e.g. `"HTTP/1.1"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Http10 => "HTTP/1.0",
+            Self::Http11 => "HTTP/1.1",
+        }
+    }
+
+    /// Try to parse a version from raw bytes.
+    #[inline]
+    pub(crate) const fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            b"HTTP/1.0" => Some(Self::Http10),
+            b"HTTP/1.1" => Some(Self::Http11),
+            _ => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request headers
+// ---------------------------------------------------------------------------
 
 /// Standard HTTP request header names.
 ///
@@ -106,7 +243,35 @@ impl RequestHeader {
             Self::UpgradeInsecureRequests => "Upgrade-Insecure-Requests",
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'static [u8] {
+        match self {
+            Self::Host => b"Host",
+            Self::Accept => b"Accept",
+            Self::AcceptEncoding => b"Accept-Encoding",
+            Self::AcceptLanguage => b"Accept-Language",
+            Self::Authorization => b"Authorization",
+            Self::CacheControl => b"Cache-Control",
+            Self::Connection => b"Connection",
+            Self::ContentType => b"Content-Type",
+            Self::ContentLength => b"Content-Length",
+            Self::Cookie => b"Cookie",
+            Self::IfNoneMatch => b"If-None-Match",
+            Self::IfModifiedSince => b"If-Modified-Since",
+            Self::Origin => b"Origin",
+            Self::Referer => b"Referer",
+            Self::UserAgent => b"User-Agent",
+            Self::Upgrade => b"Upgrade",
+            Self::UpgradeInsecureRequests => b"Upgrade-Insecure-Requests",
+        }
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Response headers
+// ---------------------------------------------------------------------------
 
 /// Standard HTTP response header names.
 ///
@@ -147,7 +312,30 @@ impl ResponseHeader {
             Self::AccessControlAllowOrigin => "Access-Control-Allow-Origin",
         }
     }
+
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &'static [u8] {
+        match self {
+            Self::ContentType => b"Content-Type",
+            Self::ContentLength => b"Content-Length",
+            Self::CacheControl => b"Cache-Control",
+            Self::Connection => b"Connection",
+            Self::Location => b"Location",
+            Self::SetCookie => b"Set-Cookie",
+            Self::Vary => b"Vary",
+            Self::ETag => b"ETag",
+            Self::LastModified => b"Last-Modified",
+            Self::Allow => b"Allow",
+            Self::Server => b"Server",
+            Self::AccessControlAllowOrigin => b"Access-Control-Allow-Origin",
+        }
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Status codes
+// ---------------------------------------------------------------------------
 
 /// HTTP response status codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
