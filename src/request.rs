@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io::{self, Read};
 
+use crate::ascii::HttpChar;
 use crate::bytes::ByteSearch;
 use crate::headers::{Header, HeaderName, HttpVersion, Method, RequestHeader};
 use crate::validate::{HttpValidate, TCHAR};
@@ -92,26 +93,71 @@ struct HeaderLineSpan {
 /// This replaces the previous two-pass approach (`find_crlf_validated` then
 /// `find_colon_validated`) — eliminating ~13% of parse time by avoiding
 /// re-scanning the header name bytes.
-#[inline(always)]
+/// Scalar header line scanner. Picks up from byte offset `start` with an
+/// optional already-discovered colon position (set by the SIMD fast path).
+#[inline]
+fn scan_header_line_scalar(
+    buf: &[u8],
+    start: usize,
+    mut colon_pos: Option<usize>,
+) -> Result<HeaderLineSpan, RequestError> {
+    let len = buf.len();
+    let mut i = start;
+    while i < len {
+        let b = buf[i];
+        if let Some(colon) = colon_pos {
+            if b == HttpChar::CarriageReturn {
+                if i + 1 < len && buf[i + 1] == HttpChar::LineFeed {
+                    return Ok(HeaderLineSpan { colon, line_end: i });
+                }
+                return Err(RequestError::MalformedHeader);
+            }
+            if b == HttpChar::LineFeed || b == HttpChar::Null {
+                return Err(RequestError::MalformedHeader);
+            }
+        } else if b == HttpChar::Colon {
+            if i == 0 {
+                return Err(RequestError::MalformedHeader);
+            }
+            colon_pos = Some(i);
+        } else if !TCHAR[b as usize] {
+            return Err(RequestError::MalformedHeader);
+        }
+        i += 1;
+    }
+    Err(RequestError::MalformedHeader)
+}
+
+/// Fused single-pass header line scanner. Finds both the colon (`:`) and
+/// the `\r\n` terminator while validating:
+///   - Header name bytes (before colon) are valid TCHAR
+///   - Header value bytes (after colon) contain no NUL, bare CR, or bare LF
+///   - The colon is not at position 0 (empty header name)
+///
+/// This replaces the previous two-pass approach (`find_crlf_validated` then
+/// `find_colon_validated`) — eliminating ~13% of parse time by avoiding
+/// re-scanning the header name bytes.
+#[inline]
 #[allow(
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     clippy::cast_ptr_alignment
 )]
 fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
-    let len = buf.len();
-
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{
             __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
             _mm_setzero_si128,
         };
+        let len = buf.len();
+        // Safety: SSE2 is guaranteed on all x86-64 processors.
+        // All loads stay within `buf[i..i+16]` where `i + 16 <= len`.
         unsafe {
-            let v_cr = _mm_set1_epi8(b'\r' as i8);
-            let v_lf = _mm_set1_epi8(b'\n' as i8);
+            let v_cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
+            let v_lf = _mm_set1_epi8(HttpChar::LineFeed.as_i8());
             let v_nul = _mm_setzero_si128();
-            let v_colon = _mm_set1_epi8(b':' as i8);
+            let v_colon = _mm_set1_epi8(HttpChar::Colon.as_i8());
             let mut i = 0;
             let mut colon_pos: Option<usize> = None;
 
@@ -154,7 +200,7 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                                 if ((nul_mask | lf_mask) & value_mask) != 0 {
                                     return Err(RequestError::MalformedHeader);
                                 }
-                                if pos + 1 < len && *buf.get_unchecked(pos + 1) == b'\n' {
+                                if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
                                     return Ok(HeaderLineSpan { colon: cpos, line_end: pos });
                                 }
                                 return Err(RequestError::MalformedHeader);
@@ -194,7 +240,7 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                             return Err(RequestError::MalformedHeader);
                         }
 
-                        if pos + 1 < len && *buf.get_unchecked(pos + 1) == b'\n' {
+                        if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
                             return Ok(HeaderLineSpan { colon: colon_pos.unwrap_unchecked(), line_end: pos });
                         }
                         return Err(RequestError::MalformedHeader);
@@ -208,65 +254,14 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
                 i += 16;
             }
 
-            // Scalar tail
-            while i < len {
-                let b = *buf.get_unchecked(i);
-                if colon_pos.is_none() {
-                    if b == b':' {
-                        if i == 0 {
-                            return Err(RequestError::MalformedHeader);
-                        }
-                        colon_pos = Some(i);
-                    } else if !TCHAR[b as usize] {
-                        return Err(RequestError::MalformedHeader);
-                    }
-                } else {
-                    if b == b'\r' {
-                        if i + 1 < len && *buf.get_unchecked(i + 1) == b'\n' {
-                            return Ok(HeaderLineSpan { colon: colon_pos.unwrap_unchecked(), line_end: i });
-                        }
-                        return Err(RequestError::MalformedHeader);
-                    }
-                    if b == b'\n' || b == 0 {
-                        return Err(RequestError::MalformedHeader);
-                    }
-                }
-                i += 1;
-            }
-
-            Err(RequestError::MalformedHeader)
+            // Scalar tail for remaining < 16 bytes
+            scan_header_line_scalar(buf, i, colon_pos)
         }
     }
 
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let mut colon_pos: Option<usize> = None;
-        let mut i = 0;
-        while i < len {
-            let b = buf[i];
-            if colon_pos.is_none() {
-                if b == b':' {
-                    if i == 0 {
-                        return Err(RequestError::MalformedHeader);
-                    }
-                    colon_pos = Some(i);
-                } else if !TCHAR[b as usize] {
-                    return Err(RequestError::MalformedHeader);
-                }
-            } else {
-                if b == b'\r' {
-                    if i + 1 < len && buf[i + 1] == b'\n' {
-                        return Ok(HeaderLineSpan { colon: colon_pos.unwrap(), line_end: i });
-                    }
-                    return Err(RequestError::MalformedHeader);
-                }
-                if b == b'\n' || b == 0 {
-                    return Err(RequestError::MalformedHeader);
-                }
-            }
-            i += 1;
-        }
-        Err(RequestError::MalformedHeader)
+        scan_header_line_scalar(buf, 0, None)
     }
 }
 
@@ -475,14 +470,14 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         let request_line = &header_bytes[..line_end];
 
         let first_space = request_line
-            .find_byte(b' ')
+            .find_byte(HttpChar::Space.as_u8())
             .ok_or(RequestError::MalformedRequestLine)?;
 
         let method_bytes = &request_line[..first_space];
         let rest = &request_line[first_space + 1..];
 
         let second_space = rest
-            .find_byte(b' ')
+            .find_byte(HttpChar::Space.as_u8())
             .ok_or(RequestError::MalformedRequestLine)?;
 
         let method = Method::from_bytes(method_bytes).ok_or(RequestError::UnsupportedMethod)?;
@@ -494,8 +489,8 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         // (e.g. "GET  /path"), which causes path interpretation differences
         // between parsers — a classic routing-level security issue.
         if path.is_empty()
-            || path[0] == b' '
-            || path[path.len() - 1] == b' '
+            || path[0] == HttpChar::Space
+            || path[path.len() - 1] == HttpChar::Space
         {
             return Err(RequestError::MalformedRequestTarget);
         }
@@ -520,8 +515,8 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
 
             // Check for empty line (header terminator \r\n)
             if remaining.len() >= 2
-                && unsafe { *remaining.get_unchecked(0) } == b'\r'
-                && unsafe { *remaining.get_unchecked(1) } == b'\n'
+                && unsafe { *remaining.get_unchecked(0) } == HttpChar::CarriageReturn
+                && unsafe { *remaining.get_unchecked(1) } == HttpChar::LineFeed
             {
                 found_end = true;
                 break;
@@ -1059,9 +1054,9 @@ mod tests {
         let result: ReadRequest = Request::read(&mut cursor, &mut buf).unwrap();
         let header_len = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".len();
         assert_eq!(result.body_offset, header_len);
-        // Extract offsets before dropping the borrow on buf.
+        // Extract offsets before releasing the borrow on buf.
         let (body_off, bytes_read) = (result.body_offset, result.bytes_read);
-        drop(result);
+        let _ = result;
         assert_eq!(&buf[body_off..bytes_read], b"body data here");
     }
 

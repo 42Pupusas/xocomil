@@ -4,6 +4,8 @@
 //! and request targets. The forbidden-byte check for header values uses
 //! SSE2 on x86-64 (16 bytes per iteration) with a scalar fallback.
 
+use crate::ascii::HttpChar;
+
 /// Lookup table for valid HTTP token characters (RFC 7230 §3.2.6).
 /// Index by byte value; `true` means the byte is a valid `tchar`.
 ///
@@ -82,8 +84,8 @@ impl HttpValidate for [u8] {
             // All loads stay within `self[i..i+16]` where `i + 16 <= len`.
             unsafe {
                 let nul = _mm_setzero_si128();
-                let cr = _mm_set1_epi8(b'\r' as i8);
-                let lf = _mm_set1_epi8(b'\n' as i8);
+                let cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
+                let lf = _mm_set1_epi8(HttpChar::LineFeed.as_i8());
                 let mut i = 0;
 
                 while i + 16 <= len {
@@ -101,7 +103,7 @@ impl HttpValidate for [u8] {
                 // Scalar tail
                 while i < len {
                     let b = *self.get_unchecked(i);
-                    if b == 0 || b == b'\r' || b == b'\n' {
+                    if b == HttpChar::Null || b == HttpChar::CarriageReturn || b == HttpChar::LineFeed {
                         return false;
                     }
                     i += 1;
@@ -113,7 +115,7 @@ impl HttpValidate for [u8] {
 
         #[cfg(not(target_arch = "x86_64"))]
         {
-            self.iter().all(|&b| b != 0 && b != b'\r' && b != b'\n')
+            self.iter().all(|&b| b != HttpChar::Null && b != HttpChar::CarriageReturn && b != HttpChar::LineFeed)
         }
     }
 
@@ -134,8 +136,8 @@ impl HttpValidate for [u8] {
             // Safety: SSE2 is guaranteed on all x86-64 processors.
             // All loads stay within `self[i..i+16]` where `i + 16 <= len`.
             unsafe {
-                let min_valid = _mm_set1_epi8(0x20); // first non-control byte
-                let del = _mm_set1_epi8(0x7F_u8 as i8);
+                let min_valid = _mm_set1_epi8(HttpChar::Space.as_i8());
+                let del = _mm_set1_epi8(HttpChar::Delete.as_i8());
                 let mut i = 0;
 
                 while i + 16 <= len {
@@ -155,7 +157,7 @@ impl HttpValidate for [u8] {
                 // Scalar tail
                 while i < len {
                     let b = *self.get_unchecked(i);
-                    if b <= 0x1F || b == 0x7F {
+                    if b <= 0x1F || b == HttpChar::Delete {
                         return false;
                     }
                     i += 1;
@@ -167,7 +169,7 @@ impl HttpValidate for [u8] {
 
         #[cfg(not(target_arch = "x86_64"))]
         {
-            self.iter().all(|&b| b > 0x1F && b != 0x7F)
+            self.iter().all(|&b| b > 0x1F && b != HttpChar::Delete)
         }
     }
 
@@ -177,7 +179,7 @@ impl HttpValidate for [u8] {
         let mut start = 0;
         while start < len {
             let b = unsafe { *self.get_unchecked(start) };
-            if b != b' ' && b != b'\t' {
+            if b != HttpChar::Space && b != HttpChar::HorizontalTab {
                 break;
             }
             start += 1;
@@ -185,7 +187,7 @@ impl HttpValidate for [u8] {
         let mut end = len;
         while end > start {
             let b = unsafe { *self.get_unchecked(end - 1) };
-            if b != b' ' && b != b'\t' {
+            if b != HttpChar::Space && b != HttpChar::HorizontalTab {
                 break;
             }
             end -= 1;

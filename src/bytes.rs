@@ -1,5 +1,7 @@
 //! SIMD-accelerated byte searching as an extension trait on `[u8]`.
 
+use crate::ascii::HttpChar;
+
 /// Extension trait providing fast byte-pattern searches on byte slices.
 ///
 /// On x86-64 targets, searches use SSE2 intrinsics (guaranteed available
@@ -86,7 +88,7 @@ impl ByteSearch for [u8] {
             // All loads stay within `self[i..i+16]` where `i + 16 <= len`.
             // `_mm_loadu_si128` performs an unaligned load, so the cast is safe.
             unsafe {
-                let cr = _mm_set1_epi8(b'\r' as i8);
+                let cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
                 let mut i = start;
 
                 while i + 16 <= len {
@@ -96,7 +98,7 @@ impl ByteSearch for [u8] {
                     while mask != 0 {
                         let bit = mask.trailing_zeros() as usize;
                         let pos = i + bit;
-                        if pos < end && *self.get_unchecked(pos + 1) == b'\n' {
+                        if pos < end && *self.get_unchecked(pos + 1) == HttpChar::LineFeed {
                             return Some(pos);
                         }
                         mask &= mask - 1;
@@ -107,7 +109,7 @@ impl ByteSearch for [u8] {
 
                 // Scalar tail for remaining < 16 bytes.
                 while i < end {
-                    if *self.get_unchecked(i) == b'\r' && *self.get_unchecked(i + 1) == b'\n' {
+                    if *self.get_unchecked(i) == HttpChar::CarriageReturn && *self.get_unchecked(i + 1) == HttpChar::LineFeed {
                         return Some(i);
                     }
                     i += 1;
@@ -121,7 +123,7 @@ impl ByteSearch for [u8] {
         {
             let mut i = start;
             while i < end {
-                if self[i] == b'\r' && self[i + 1] == b'\n' {
+                if self[i] == HttpChar::CarriageReturn && self[i + 1] == HttpChar::LineFeed {
                     return Some(i);
                 }
                 i += 1;
@@ -153,7 +155,7 @@ impl ByteSearch for [u8] {
             // Scalar checks at `pos+1..pos+3` stay within bounds because `pos < end`
             // and `end = len - 3`.
             unsafe {
-                let cr = _mm_set1_epi8(b'\r' as i8);
+                let cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
                 let mut i = start;
 
                 while i + 16 <= len {
@@ -164,9 +166,9 @@ impl ByteSearch for [u8] {
                         let bit = mask.trailing_zeros() as usize;
                         let pos = i + bit;
                         if pos < end
-                            && *self.get_unchecked(pos + 1) == b'\n'
-                            && *self.get_unchecked(pos + 2) == b'\r'
-                            && *self.get_unchecked(pos + 3) == b'\n'
+                            && *self.get_unchecked(pos + 1) == HttpChar::LineFeed
+                            && *self.get_unchecked(pos + 2) == HttpChar::CarriageReturn
+                            && *self.get_unchecked(pos + 3) == HttpChar::LineFeed
                         {
                             return Some(pos + 4);
                         }
@@ -178,10 +180,10 @@ impl ByteSearch for [u8] {
 
                 // Scalar tail
                 while i < end {
-                    if *self.get_unchecked(i) == b'\r'
-                        && *self.get_unchecked(i + 1) == b'\n'
-                        && *self.get_unchecked(i + 2) == b'\r'
-                        && *self.get_unchecked(i + 3) == b'\n'
+                    if *self.get_unchecked(i) == HttpChar::CarriageReturn
+                        && *self.get_unchecked(i + 1) == HttpChar::LineFeed
+                        && *self.get_unchecked(i + 2) == HttpChar::CarriageReturn
+                        && *self.get_unchecked(i + 3) == HttpChar::LineFeed
                     {
                         return Some(i + 4);
                     }
@@ -196,10 +198,10 @@ impl ByteSearch for [u8] {
         {
             let mut i = start;
             while i < end {
-                if self[i] == b'\r'
-                    && self[i + 1] == b'\n'
-                    && self[i + 2] == b'\r'
-                    && self[i + 3] == b'\n'
+                if self[i] == HttpChar::CarriageReturn
+                    && self[i + 1] == HttpChar::LineFeed
+                    && self[i + 2] == HttpChar::CarriageReturn
+                    && self[i + 3] == HttpChar::LineFeed
                 {
                     return Some(i + 4);
                 }

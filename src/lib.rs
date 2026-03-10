@@ -43,6 +43,7 @@
 //! assert!(response.ends_with("hello"));
 //! ```
 
+pub mod ascii;
 pub(crate) mod bytes;
 pub mod headers;
 pub mod request;

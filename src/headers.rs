@@ -248,7 +248,7 @@ impl RequestHeader {
     /// Branchless case-insensitive comparison using the OR-0x20 trick.
     /// Only valid for ASCII header names (enforced by tchar validation).
     /// The `expected` slice must already be lowercase.
-    #[inline(always)]
+    #[inline]
     const fn eq_ci(input: &[u8], expected: &[u8]) -> bool {
         let mut i = 0;
         while i < expected.len() {
@@ -265,11 +265,18 @@ impl RequestHeader {
     ///
     /// Uses length + first-byte dispatch to avoid full comparisons for
     /// non-matching headers, and branchless OR-0x20 for the final check.
-    #[inline(always)]
+    #[inline]
     pub(crate) const fn from_bytes_ignore_case(bytes: &[u8]) -> Option<Self> {
-        // Dispatch on length first, then first byte (lowered) to minimise
-        // comparisons. The OR-0x20 trick lowercases ASCII letters in one
-        // operation with no branch.
+        match bytes.len() {
+            4..=10 => Self::match_short(bytes),
+            12..=25 => Self::match_long(bytes),
+            _ => None,
+        }
+    }
+
+    /// Match headers with name length 4–10.
+    #[inline]
+    const fn match_short(bytes: &[u8]) -> Option<Self> {
         match bytes.len() {
             4 => {
                 if Self::eq_ci(bytes, b"host") {
@@ -320,6 +327,15 @@ impl RequestHeader {
                 }
                 _ => {}
             },
+            _ => {}
+        }
+        None
+    }
+
+    /// Match headers with name length 12–25.
+    #[inline]
+    const fn match_long(bytes: &[u8]) -> Option<Self> {
+        match bytes.len() {
             12 => {
                 if Self::eq_ci(bytes, b"content-type") {
                     return Some(Self::ContentType);

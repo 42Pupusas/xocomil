@@ -1,5 +1,6 @@
 use std::io::{self, Read, Write};
 
+use crate::ascii::HttpChar;
 use crate::headers::{Header, HeaderName, StatusCode};
 use crate::validate::HttpValidate;
 
@@ -12,12 +13,12 @@ const fn format_usize(n: usize) -> FormattedUsize {
     let mut pos = buf.len();
     if n == 0 {
         pos -= 1;
-        buf[pos] = b'0';
+        buf[pos] = HttpChar::Zero as u8;
     } else {
         let mut rem = n;
         while rem > 0 {
             pos -= 1;
-            buf[pos] = b'0' + (rem % 10) as u8;
+            buf[pos] = HttpChar::Zero as u8 + (rem % 10) as u8;
             rem /= 10;
         }
     }

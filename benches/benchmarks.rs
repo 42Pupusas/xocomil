@@ -100,8 +100,8 @@ fn bench_header_lookup(c: &mut Criterion) {
 // HTTP response writing
 // ---------------------------------------------------------------------------
 
-fn bench_response_write(c: &mut Criterion) {
-    let mut group = c.benchmark_group("response_write");
+fn bench_response_write_simple(c: &mut Criterion) {
+    let mut group = c.benchmark_group("response_write_simple");
 
     // Minimal response with small body
     group.bench_function("minimal_200", |b| {
@@ -114,6 +114,39 @@ fn bench_response_write(c: &mut Criterion) {
                 .unwrap();
         });
     });
+
+    // Headers-only write (streaming use case)
+    group.bench_function("headers_only", |b| {
+        let mut buf = Vec::with_capacity(256);
+        b.iter(|| {
+            buf.clear();
+            Response::<16>::new(StatusCode::Ok)
+                .header(ResponseHeader::ContentType, b"application/octet-stream")
+                .unwrap()
+                .header(ResponseHeader::Connection, b"keep-alive")
+                .unwrap()
+                .write_headers_to(black_box(&mut buf))
+                .unwrap();
+        });
+    });
+
+    // 404 response (common fast path)
+    group.bench_function("not_found", |b| {
+        let body = b"Not Found";
+        let mut buf = Vec::with_capacity(256);
+        b.iter(|| {
+            buf.clear();
+            Response::<16>::new(StatusCode::NotFound)
+                .write(black_box(&mut buf), black_box(body))
+                .unwrap();
+        });
+    });
+
+    group.finish();
+}
+
+fn bench_response_write_complex(c: &mut Criterion) {
+    let mut group = c.benchmark_group("response_write_complex");
 
     // Typical HTML response with several headers
     group.bench_function("html_with_headers", |b| {
@@ -179,21 +212,6 @@ fn bench_response_write(c: &mut Criterion) {
         });
     });
 
-    // Headers-only write (streaming use case)
-    group.bench_function("headers_only", |b| {
-        let mut buf = Vec::with_capacity(256);
-        b.iter(|| {
-            buf.clear();
-            Response::<16>::new(StatusCode::Ok)
-                .header(ResponseHeader::ContentType, b"application/octet-stream")
-                .unwrap()
-                .header(ResponseHeader::Connection, b"keep-alive")
-                .unwrap()
-                .write_headers_to(black_box(&mut buf))
-                .unwrap();
-        });
-    });
-
     // Large body (Content-Length auto-format)
     group.bench_function("large_body_1kb", |b| {
         let body = vec![b'x'; 1024];
@@ -204,18 +222,6 @@ fn bench_response_write(c: &mut Criterion) {
                 .header(ResponseHeader::ContentType, b"text/plain")
                 .unwrap()
                 .write(black_box(&mut buf), black_box(&body))
-                .unwrap();
-        });
-    });
-
-    // 404 response (common fast path)
-    group.bench_function("not_found", |b| {
-        let body = b"Not Found";
-        let mut buf = Vec::with_capacity(256);
-        b.iter(|| {
-            buf.clear();
-            Response::<16>::new(StatusCode::NotFound)
-                .write(black_box(&mut buf), black_box(body))
                 .unwrap();
         });
     });
@@ -231,6 +237,7 @@ criterion_group!(
     benches,
     bench_parse_headers,
     bench_header_lookup,
-    bench_response_write,
+    bench_response_write_simple,
+    bench_response_write_complex,
 );
 criterion_main!(benches);
