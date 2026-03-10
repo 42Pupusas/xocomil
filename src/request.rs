@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::{self, Read};
 
-use super::HeaderName;
+use crate::headers::HeaderName;
 
 /// Default maximum byte size for HTTP headers (8 KiB).
 pub const DEFAULT_MAX_HEADER_SIZE: usize = 8192;
@@ -70,9 +70,9 @@ impl From<RequestError> for io::Error {
 /// The const generic `MAX_HDRS` controls the maximum number of headers
 /// stored. Defaults to [`DEFAULT_MAX_HEADERS`] (32).
 #[must_use]
-pub struct Request<'a, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
-    path: &'a [u8],
-    headers: [(&'a [u8], &'a [u8]); MAX_HDRS],
+pub struct Request<'buf, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
+    path: &'buf [u8],
+    headers: [(&'buf [u8], &'buf [u8]); MAX_HDRS],
     header_count: usize,
 }
 
@@ -85,11 +85,11 @@ impl<const MAX_HDRS: usize> std::fmt::Debug for Request<'_, MAX_HDRS> {
     }
 }
 
-impl<'a, const MAX_HDRS: usize> Request<'a, MAX_HDRS> {
+impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     /// Returns the request path as raw bytes.
     #[inline]
     #[must_use]
-    pub const fn path(&self) -> &'a [u8] {
+    pub const fn path(&self) -> &'buf [u8] {
         self.path
     }
 
@@ -99,15 +99,14 @@ impl<'a, const MAX_HDRS: usize> Request<'a, MAX_HDRS> {
     ///
     /// Returns `std::str::Utf8Error` if the path is not valid UTF-8.
     #[inline]
-    pub const fn path_str(&self) -> Result<&'a str, std::str::Utf8Error> {
+    pub const fn path_str(&self) -> Result<&'buf str, std::str::Utf8Error> {
         std::str::from_utf8(self.path)
     }
 
     /// Look up a header value by name (case-insensitive).
     /// Returns the raw bytes of the value.
     #[inline]
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn header(&self, name: impl HeaderName) -> Option<&'a [u8]> {
+    pub fn header<'name>(&self, name: impl HeaderName<'name>) -> Option<&'buf [u8]> {
         let name_bytes = name.as_header_bytes();
         for i in 0..self.header_count {
             let (hdr_name, _) = self.headers[i];
@@ -124,11 +123,10 @@ impl<'a, const MAX_HDRS: usize> Request<'a, MAX_HDRS> {
     ///
     /// Returns `std::str::Utf8Error` if the header value is not valid UTF-8.
     #[inline]
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn header_str(
+    pub fn header_str<'name>(
         &self,
-        name: impl HeaderName,
-    ) -> Result<Option<&'a str>, std::str::Utf8Error> {
+        name: impl HeaderName<'name>,
+    ) -> Result<Option<&'buf str>, std::str::Utf8Error> {
         self.header(name)
             .map_or(Ok(None), |v| std::str::from_utf8(v).map(Some))
     }
@@ -151,10 +149,10 @@ impl<'a, const MAX_HDRS: usize> Request<'a, MAX_HDRS> {
 ///
 /// Returns `RequestError` if the reader closes prematurely, headers exceed
 /// `BUF_SIZE`, or the request is malformed.
-pub fn read_request<'a, const BUF_SIZE: usize, const MAX_HDRS: usize>(
+pub fn read_request<'buf, const BUF_SIZE: usize, const MAX_HDRS: usize>(
     reader: &mut impl Read,
-    buf: &'a mut [u8; BUF_SIZE],
-) -> Result<Request<'a, MAX_HDRS>, RequestError> {
+    buf: &'buf mut [u8; BUF_SIZE],
+) -> Result<Request<'buf, MAX_HDRS>, RequestError> {
     let mut filled = 0;
 
     let header_end = loop {
@@ -406,7 +404,7 @@ pub fn parse_headers<const MAX_HDRS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::RequestHeader;
+    use crate::headers::RequestHeader;
 
     // -----------------------------------------------------------------------
     // Basic parsing

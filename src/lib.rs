@@ -10,8 +10,8 @@
 //! ## Parsing requests
 //!
 //! ```
-//! use xocomil::http::request::{self, parse_headers, Request};
-//! use xocomil::http::RequestHeader;
+//! use xocomil::request::{parse_headers, Request};
+//! use xocomil::headers::RequestHeader;
 //!
 //! let raw = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\n";
 //! let req: Request = parse_headers(raw).unwrap();
@@ -28,12 +28,13 @@
 //! ## Writing responses
 //!
 //! ```
-//! use xocomil::http::StatusCode;
-//! use xocomil::http::response::Response;
+//! use xocomil::headers::{StatusCode, ResponseHeader};
+//! use xocomil::response::Response;
 //!
 //! let mut output = Vec::new();
+//!
 //! Response::<16>::new(StatusCode::Ok)
-//!     .header("Content-Type", "text/plain").unwrap()
+//!     .header(ResponseHeader::ContentType, b"text/plain").unwrap()
 //!     .write(&mut output, b"hello")
 //!     .unwrap();
 //!
@@ -42,4 +43,6 @@
 //! assert!(response.ends_with("hello"));
 //! ```
 
-pub mod http;
+pub mod headers;
+pub mod request;
+pub mod response;

@@ -3,7 +3,7 @@
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 
-use xocomil::http::request::{self, parse_headers};
+use xocomil::request::{self, parse_headers};
 
 type Request<'a> = request::Request<'a>;
 

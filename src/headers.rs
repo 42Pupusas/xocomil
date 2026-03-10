@@ -1,52 +1,65 @@
-//! HTTP request parsing and response writing primitives.
+//! HTTP header name types and the [`HeaderName`] trait.
 //!
-//! This module provides:
-//! - [`RequestHeader`] / [`ResponseHeader`] — type-safe header name enums
-//! - [`HeaderName`] — trait for generic header name lookup
-//! - [`StatusCode`] — HTTP status codes
-//! - [`request`] — zero-allocation request parsing
-//! - [`response`] — zero-allocation response writing
-
-pub mod request;
-pub mod response;
+//! Provides type-safe header enums ([`RequestHeader`], [`ResponseHeader`])
+//! and the generic [`HeaderName`] trait that unifies enum and `&str` lookups.
 
 /// Trait for types that can be used as an HTTP header name.
 ///
 /// Implemented for [`RequestHeader`], [`ResponseHeader`], and `&str`,
 /// enabling both type-safe and dynamic header lookups with zero overhead.
-pub trait HeaderName {
-    fn as_header_str(&self) -> &str;
+///
+/// The lifetime parameter ensures that enum variants (which return
+/// `&'static str`) and string slices both work correctly when the
+/// name needs to be stored.
+pub trait HeaderName<'name>: Copy {
+    /// Return the header name as bytes.
+    fn as_header_bytes(self) -> &'name [u8];
 
+    /// Return the header name as a string slice.
     #[inline]
-    fn as_header_bytes(&self) -> &[u8] {
-        self.as_header_str().as_bytes()
+    fn as_header_str(self) -> &'name str {
+        // Safety: all implementations produce valid UTF-8 (enum variants
+        // return static strings, and &str is always valid UTF-8).
+        unsafe { std::str::from_utf8_unchecked(self.as_header_bytes()) }
     }
 }
 
-impl HeaderName for &str {
+impl<'name> HeaderName<'name> for &'name str {
     #[inline]
-    fn as_header_str(&self) -> &str {
+    fn as_header_bytes(self) -> &'name [u8] {
+        self.as_bytes()
+    }
+
+    #[inline]
+    fn as_header_str(self) -> &'name str {
         self
     }
 }
 
-impl HeaderName for RequestHeader {
+impl<'name> HeaderName<'name> for &'name [u8] {
     #[inline]
-    fn as_header_str(&self) -> &str {
-        self.as_str()
+    fn as_header_bytes(self) -> &'name [u8] {
+        self
     }
 }
 
-impl HeaderName for ResponseHeader {
+impl<'name> HeaderName<'name> for RequestHeader {
     #[inline]
-    fn as_header_str(&self) -> &str {
-        self.as_str()
+    fn as_header_bytes(self) -> &'name [u8] {
+        self.as_str().as_bytes()
+    }
+}
+
+impl<'name> HeaderName<'name> for ResponseHeader {
+    #[inline]
+    fn as_header_bytes(self) -> &'name [u8] {
+        self.as_str().as_bytes()
     }
 }
 
 /// Standard HTTP request header names.
 ///
-/// Use with [`request::Request::header`] for type-safe, zero-cost lookups.
+/// Use with [`crate::request::Request::header`] for type-safe, zero-cost lookups.
 /// Each variant maps to its canonical HTTP header string via [`as_str`](Self::as_str).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestHeader {
@@ -97,7 +110,7 @@ impl RequestHeader {
 
 /// Standard HTTP response header names.
 ///
-/// Use with [`response::Response::header`] via [`as_str`](Self::as_str),
+/// Use with [`crate::response::Response::header`] via [`as_str`](Self::as_str),
 /// or pass raw `&str` for non-standard headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseHeader {
