@@ -1,6 +1,39 @@
 use std::io::{self, Read, Write};
 
 use crate::headers::{Header, HeaderName, StatusCode};
+use crate::validate::HttpValidate;
+
+/// Format a `usize` as decimal digits on the stack (no heap allocation).
+/// Returns a `(buffer, start)` pair; the formatted bytes are `buffer[start..]`.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn format_usize(n: usize) -> FormattedUsize {
+    let mut buf = [0u8; 20]; // usize::MAX is at most 20 digits
+    let mut pos = buf.len();
+    if n == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        let mut rem = n;
+        while rem > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+        }
+    }
+    FormattedUsize { buf, start: pos }
+}
+
+struct FormattedUsize {
+    buf: [u8; 20],
+    start: usize,
+}
+
+impl FormattedUsize {
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[self.start..]
+    }
+}
 
 /// Default maximum number of response headers.
 pub const DEFAULT_MAX_RESPONSE_HEADERS: usize = 16;
@@ -89,9 +122,13 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     /// Accepts any [`HeaderName`] — pass `ResponseHeader::ContentType`
     /// for type-safe names, or a raw `&str`.
     ///
+    /// Header names must consist of valid HTTP token characters (RFC 7230
+    /// §3.2.6) and values must not contain NUL, CR, or LF bytes.
+    ///
     /// # Errors
     ///
-    /// Returns `io::Error` if the number of headers exceeds `MAX_HDRS`.
+    /// Returns `io::Error` if the number of headers exceeds `MAX_HDRS`,
+    /// or if the header name or value contains forbidden bytes.
     pub fn header(mut self, name: impl HeaderName<'resp>, value: &'resp [u8]) -> io::Result<Self> {
         if self.header_count >= MAX_HDRS {
             return Err(io::Error::new(
@@ -99,7 +136,20 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
                 "response header capacity exceeded",
             ));
         }
-        self.headers[self.header_count] = Header::new(name.as_header_bytes(), value);
+        let name_bytes = name.as_header_bytes();
+        if !name_bytes.is_valid_token() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "response header name contains invalid byte",
+            ));
+        }
+        if !value.is_valid_header_value() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "response header value contains forbidden byte (NUL, CR, or LF)",
+            ));
+        }
+        self.headers[self.header_count] = Header::new(name_bytes, value);
         self.header_count += 1;
         Ok(self)
     }
@@ -135,13 +185,40 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
 
     /// Write the full response (headers + in-memory body).
     ///
+    /// Automatically appends a `Content-Length` header matching `body.len()`
+    /// unless the caller already set one.
+    ///
     /// Does **not** flush the writer — the caller controls flushing.
     ///
     /// # Errors
     ///
     /// Returns `io::Error` if writing to the writer fails.
     pub fn write(self, writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
-        self.write_headers_to(writer)?;
+        // Status line
+        writer.write_all(self.status.status_line())?;
+
+        // User-supplied headers; track whether Content-Length was set.
+        let mut has_content_length = false;
+        for i in 0..self.header_count {
+            let hdr = &self.headers[i];
+            if hdr.name().eq_ignore_ascii_case(b"Content-Length") {
+                has_content_length = true;
+            }
+            writer.write_all(hdr.name())?;
+            writer.write_all(b": ")?;
+            writer.write_all(hdr.value())?;
+            writer.write_all(b"\r\n")?;
+        }
+
+        // Auto Content-Length when the caller didn't provide one.
+        if !has_content_length {
+            writer.write_all(b"Content-Length: ")?;
+            writer.write_all(format_usize(body.len()).as_bytes())?;
+            writer.write_all(b"\r\n")?;
+        }
+
+        // End of headers + body
+        writer.write_all(b"\r\n")?;
         if !body.is_empty() {
             writer.write_all(body)?;
         }
@@ -259,8 +336,14 @@ mod tests {
     fn all_status_codes() {
         for (status, expected) in [
             (StatusCode::Ok, "200 OK"),
+            (StatusCode::MovedPermanently, "301 Moved Permanently"),
+            (StatusCode::Found, "302 Found"),
+            (StatusCode::NotModified, "304 Not Modified"),
+            (StatusCode::BadRequest, "400 Bad Request"),
+            (StatusCode::Forbidden, "403 Forbidden"),
             (StatusCode::NotFound, "404 Not Found"),
             (StatusCode::MethodNotAllowed, "405 Method Not Allowed"),
+            (StatusCode::InternalServerError, "500 Internal Server Error"),
             (StatusCode::ServiceUnavailable, "503 Service Unavailable"),
         ] {
             let resp = render_empty(Response::new(status));
@@ -365,5 +448,92 @@ mod tests {
             .unwrap()
             .header("C", b"3");
         assert!(result.is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Header validation (response splitting prevention)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rejects_value_with_crlf_injection() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("Content-Type", b"text/html\r\nX-Injected: evil");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_value_with_nul() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("X-Bad", b"val\x00ue");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_value_with_bare_cr() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("X-Bad", b"val\rue");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_value_with_bare_lf() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("X-Bad", b"val\nue");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_header_name() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("Bad Name", b"value");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_header_name_with_crlf() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("Bad\r\nName", b"value");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_empty_header_name() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("", b"value");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn allows_valid_header_value_with_high_bytes() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("X-Custom", &[0x80, 0xFF, 0xFE]);
+        assert!(result.is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // Auto Content-Length
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn auto_content_length_added() {
+        let resp = render(Response::new(StatusCode::Ok), b"hello");
+        assert!(resp.contains("Content-Length: 5\r\n"));
+    }
+
+    #[test]
+    fn auto_content_length_zero() {
+        let resp = render_empty(Response::new(StatusCode::Ok));
+        assert!(resp.contains("Content-Length: 0\r\n"));
+    }
+
+    #[test]
+    fn manual_content_length_not_duplicated() {
+        let resp = render(
+            Response::new(StatusCode::Ok)
+                .header("Content-Length", b"5")
+                .unwrap(),
+            b"hello",
+        );
+        assert_eq!(resp.matches("Content-Length").count(), 1);
     }
 }

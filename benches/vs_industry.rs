@@ -71,7 +71,7 @@ fn bench_parsing_htmx(c: &mut Criterion) {
 fn bench_parsing_many_headers(c: &mut Criterion) {
     let mut group = c.benchmark_group("parse_many_headers");
 
-    let mut raw = b"GET /features HTTP/1.1\r\n".to_vec();
+    let mut raw = b"GET /features HTTP/1.1\r\nHost: localhost\r\n".to_vec();
     for i in 0..30 {
         raw.extend_from_slice(format!("X-Header-{i}: value-{i}\r\n").as_bytes());
     }

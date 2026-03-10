@@ -3,6 +3,7 @@ use std::io::{self, Read};
 
 use crate::bytes::ByteSearch;
 use crate::headers::{Header, HeaderName, HttpVersion, Method, RequestHeader};
+use crate::validate::{HttpValidate, TCHAR};
 
 /// Default maximum byte size for HTTP headers (8 KiB).
 pub const DEFAULT_MAX_HEADER_SIZE: usize = 8192;
@@ -18,10 +19,14 @@ pub enum RequestError {
     NoRequestLine,
     IncompleteHeaders,
     MalformedRequestLine,
+    MalformedRequestTarget,
     MalformedHeader,
     UnsupportedMethod,
     UnsupportedHttpVersion,
     TooManyHeaders,
+    MissingHostHeader,
+    DuplicateHeader,
+    ConflictingHeaders,
 }
 
 impl fmt::Display for RequestError {
@@ -33,10 +38,16 @@ impl fmt::Display for RequestError {
             Self::NoRequestLine => write!(f, "no request line"),
             Self::IncompleteHeaders => write!(f, "headers not terminated by \\r\\n\\r\\n"),
             Self::MalformedRequestLine => write!(f, "malformed request line"),
+            Self::MalformedRequestTarget => write!(f, "request target contains invalid byte"),
             Self::MalformedHeader => write!(f, "malformed header line"),
             Self::UnsupportedMethod => write!(f, "unsupported method"),
             Self::UnsupportedHttpVersion => write!(f, "unsupported HTTP version"),
             Self::TooManyHeaders => write!(f, "too many headers"),
+            Self::MissingHostHeader => write!(f, "missing required Host header"),
+            Self::DuplicateHeader => write!(f, "duplicate header not allowed"),
+            Self::ConflictingHeaders => {
+                write!(f, "conflicting Transfer-Encoding and Content-Length")
+            }
         }
     }
 }
@@ -65,29 +76,6 @@ impl From<RequestError> for io::Error {
     }
 }
 
-/// Lookup table for valid HTTP token characters (RFC 7230 §3.2.6).
-/// Index by byte value; `true` means the byte is a valid `tchar`.
-///
-/// ```text
-/// tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+"
-///       / "-" / "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
-/// ```
-#[allow(clippy::cast_possible_truncation)]
-static TCHAR: [bool; 256] = {
-    let mut t = [false; 256];
-    let mut i = 0u16;
-    while i < 256 {
-        t[i as usize] = matches!(
-            i as u8,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
-                | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-                | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-        );
-        i += 1;
-    }
-    t
-};
-
 /// Find the colon in a header line, validating that every byte before it
 /// is a valid tchar (RFC 7230 §3.2.6). Single pass — no separate scan.
 #[inline]
@@ -110,79 +98,14 @@ fn find_colon_validated(line: &[u8]) -> Result<usize, RequestError> {
     Err(RequestError::MalformedHeader)
 }
 
-/// Trim leading/trailing OWS from a header value and reject forbidden bytes
-/// (NUL, bare CR, bare LF).
-///
-/// The forbidden-byte check uses SSE2 on x86-64 to scan 16 bytes at a time.
+/// Trim leading/trailing OWS and reject forbidden bytes (NUL, CR, LF).
+/// SIMD-accelerated on x86-64 via [`HttpValidate::is_valid_header_value`].
 #[inline]
-#[allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_ptr_alignment
-)]
 fn trim_and_validate_value(raw: &[u8]) -> Result<&[u8], RequestError> {
-    // Trim leading OWS
-    let start = raw
-        .iter()
-        .position(|&b| b != b' ' && b != b'\t')
-        .unwrap_or(raw.len());
-
-    // Trim trailing OWS (RFC 7230 §3.2.6)
-    let end = raw[start..]
-        .iter()
-        .rposition(|&b| b != b' ' && b != b'\t')
-        .map_or(start, |p| start + p + 1);
-
-    let value = &raw[start..end];
-
-    // Validate: no NUL (0x00), bare CR (0x0D), or bare LF (0x0A)
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{
-            __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
-            _mm_set1_epi8, _mm_setzero_si128,
-        };
-        let len = value.len();
-        // Safety: SSE2 is guaranteed on all x86-64 processors.
-        // All loads stay within `value[i..i+16]` where `i + 16 <= len`.
-        unsafe {
-            let nul = _mm_setzero_si128();
-            let cr = _mm_set1_epi8(b'\r' as i8);
-            let lf = _mm_set1_epi8(b'\n' as i8);
-            let mut i = 0;
-
-            while i + 16 <= len {
-                let chunk = _mm_loadu_si128(value.as_ptr().add(i).cast::<__m128i>());
-                let bad = _mm_or_si128(
-                    _mm_cmpeq_epi8(chunk, nul),
-                    _mm_or_si128(_mm_cmpeq_epi8(chunk, cr), _mm_cmpeq_epi8(chunk, lf)),
-                );
-                if _mm_movemask_epi8(bad) != 0 {
-                    return Err(RequestError::MalformedHeader);
-                }
-                i += 16;
-            }
-
-            // Scalar tail
-            while i < len {
-                let b = *value.get_unchecked(i);
-                if b == 0 || b == b'\r' || b == b'\n' {
-                    return Err(RequestError::MalformedHeader);
-                }
-                i += 1;
-            }
-        }
+    let value = raw.trim_ows();
+    if !value.is_valid_header_value() {
+        return Err(RequestError::MalformedHeader);
     }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        for &b in value {
-            if b == 0 || b == b'\r' || b == b'\n' {
-                return Err(RequestError::MalformedHeader);
-            }
-        }
-    }
-
     Ok(value)
 }
 
@@ -295,6 +218,13 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         self.header_count
     }
 
+    /// Returns all parsed headers as a slice.
+    #[inline]
+    #[must_use]
+    pub fn headers(&self) -> &[Header<'buf>] {
+        &self.headers[..self.header_count]
+    }
+
     /// Read HTTP headers from a reader into the caller-provided buffer.
     /// Returns the parsed request borrowing from `buf`.
     ///
@@ -340,9 +270,12 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     ///
     /// # Errors
     ///
-    /// Returns `RequestError` if the request is malformed, the method is not
-    /// GET, or the `\r\n\r\n` terminator is missing.
+    /// Returns `RequestError` if the request is malformed, the method is
+    /// unsupported, or the `\r\n\r\n` terminator is missing.
+    #[inline]
     pub fn parse(header_bytes: &'buf [u8]) -> Result<Self, RequestError> {
+        // Compile-time guarantee that header indices fit in u8.
+        const { assert!(MAX_HDRS < u8::MAX as usize, "MAX_HDRS must be <= 254") }
         let line_end = header_bytes
             .find_crlf(0)
             .ok_or(RequestError::NoRequestLine)?;
@@ -368,11 +301,18 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
 
         let path = &request_line[first_space + 1..first_space + 1 + second_space];
 
+        // Reject control characters in the request target (RFC 7230 §3.1.1).
+        if !path.is_valid_request_target() {
+            return Err(RequestError::MalformedRequestTarget);
+        }
+
         let mut headers = [Header::EMPTY; MAX_HDRS];
         let mut known = [u8::MAX; RequestHeader::COUNT];
         let mut header_count: usize = 0;
         let mut pos = line_end + 2;
         let mut found_end = false;
+        let mut has_transfer_encoding = false;
+        let mut has_content_length = false;
 
         while pos < header_bytes.len() {
             let remaining = &header_bytes[pos..];
@@ -401,14 +341,25 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             }
             headers[header_count] = Header::new(name, value);
 
-            // Populate O(1) lookup table for known headers (first occurrence wins).
-            // Cast is safe: header_count < MAX_HDRS ≤ 254 (checked above).
+            // Populate O(1) lookup table for known headers.
+            // Reject duplicate Host and Content-Length headers
+            // (RFC 7230 §5.4, §3.3.3).
             #[allow(clippy::cast_possible_truncation)]
             if let Some(rh) = RequestHeader::from_bytes_ignore_case(name) {
                 let slot = rh as usize;
                 if known[slot] == u8::MAX {
                     known[slot] = header_count as u8;
+                } else if matches!(rh, RequestHeader::Host | RequestHeader::ContentLength) {
+                    return Err(RequestError::DuplicateHeader);
                 }
+            }
+
+            // Track Transfer-Encoding and Content-Length for conflict detection.
+            if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
+                has_transfer_encoding = true;
+            }
+            if name.eq_ignore_ascii_case(b"Content-Length") {
+                has_content_length = true;
             }
 
             header_count += 1;
@@ -418,6 +369,19 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
 
         if !found_end {
             return Err(RequestError::IncompleteHeaders);
+        }
+
+        // RFC 7230 §3.3.3: reject requests with both Transfer-Encoding
+        // and Content-Length, as this is a classic request smuggling vector.
+        if has_transfer_encoding && has_content_length {
+            return Err(RequestError::ConflictingHeaders);
+        }
+
+        // RFC 7230 §5.4: HTTP/1.1 requests MUST include exactly one Host header.
+        if matches!(version, HttpVersion::Http11)
+            && known[RequestHeader::Host as usize] == u8::MAX
+        {
+            return Err(RequestError::MissingHostHeader);
         }
 
         Ok(Request {
@@ -507,7 +471,7 @@ mod tests {
 
     #[test]
     fn headers_case_insensitive() {
-        let raw = b"GET / HTTP/1.1\r\nX-Custom: value\r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Custom: value\r\n\r\n";
         let req: Request = Request::parse(raw).unwrap();
         assert_eq!(req.header("x-custom"), Some(&b"value"[..]));
         assert_eq!(req.header("X-CUSTOM"), Some(&b"value"[..]));
@@ -532,7 +496,7 @@ mod tests {
 
     #[test]
     fn header_value_with_colon() {
-        let raw = b"GET / HTTP/1.1\r\nX-Url: http://example.com:8080/path\r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Url: http://example.com:8080/path\r\n\r\n";
         let req: Request = Request::parse(raw).unwrap();
         assert_eq!(
             req.header("X-Url"),
@@ -541,11 +505,25 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_headers_returns_first() {
-        let raw = b"GET / HTTP/1.1\r\nX-Dup: first\r\nX-Dup: second\r\n\r\n";
+    fn duplicate_unknown_headers_returns_first() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Dup: first\r\nX-Dup: second\r\n\r\n";
         let req: Request = Request::parse(raw).unwrap();
         assert_eq!(req.header("X-Dup"), Some(&b"first"[..]));
-        assert_eq!(req.header_count(), 2);
+        assert_eq!(req.header_count(), 3);
+    }
+
+    #[test]
+    fn rejects_duplicate_host() {
+        let raw = b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::DuplicateHeader));
+    }
+
+    #[test]
+    fn rejects_duplicate_content_length() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::DuplicateHeader));
     }
 
     // -----------------------------------------------------------------------
@@ -584,7 +562,7 @@ mod tests {
 
     #[test]
     fn header_str_invalid_utf8() {
-        let mut raw = b"GET / HTTP/1.1\r\nX-Bad: ".to_vec();
+        let mut raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Bad: ".to_vec();
         raw.extend_from_slice(&[0xFF, 0xFE]);
         raw.extend_from_slice(b"\r\n\r\n");
         let req: Request = Request::parse(&raw).unwrap();
@@ -618,14 +596,14 @@ mod tests {
 
     #[test]
     fn header_with_empty_value_after_colon() {
-        let raw = b"GET / HTTP/1.1\r\nX-Empty:\r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Empty:\r\n\r\n";
         let req: Request = Request::parse(raw).unwrap();
         assert_eq!(req.header("X-Empty"), Some(&b""[..]));
     }
 
     #[test]
     fn header_with_only_whitespace_value() {
-        let raw = b"GET / HTTP/1.1\r\nX-Blank:   \r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Blank:   \r\n\r\n";
         let req: Request = Request::parse(raw).unwrap();
         assert_eq!(req.header("X-Blank"), Some(&b""[..]));
     }
@@ -661,19 +639,27 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn rejects_non_get() {
+    fn rejects_unsupported_methods() {
         for method in [
             b"POST" as &[u8],
             b"PUT",
             b"DELETE",
             b"PATCH",
-            b"HEAD",
             b"OPTIONS",
         ] {
             let raw = [method, b" /path HTTP/1.1\r\n\r\n"].concat();
             let err = Request::<DEFAULT_MAX_HEADERS>::parse(&raw).unwrap_err();
             assert!(matches!(err, RequestError::UnsupportedMethod));
         }
+    }
+
+    #[test]
+    fn parse_head_request() {
+        let raw = b"HEAD /resource HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.method(), Method::Head);
+        assert_eq!(req.method().as_str(), "HEAD");
+        assert_eq!(req.path(), b"/resource");
     }
 
     #[test]
@@ -722,13 +708,27 @@ mod tests {
     }
 
     #[test]
-    fn binary_path_parses_successfully() {
+    fn binary_path_high_bytes_allowed() {
         let mut raw = b"GET /".to_vec();
         raw.extend_from_slice(&[0xFF, 0xFE]);
-        raw.extend_from_slice(b" HTTP/1.1\r\n\r\n");
+        raw.extend_from_slice(b" HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let req: Request = Request::parse(&raw).unwrap();
         assert_eq!(&req.path()[..1], b"/");
         assert!(req.path_str().is_err());
+    }
+
+    #[test]
+    fn rejects_path_with_null_byte() {
+        let raw = b"GET /file.txt\x00.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MalformedRequestTarget));
+    }
+
+    #[test]
+    fn rejects_path_with_control_chars() {
+        let raw = b"GET /bad\x01path HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MalformedRequestTarget));
     }
 
     #[test]
@@ -779,7 +779,7 @@ mod tests {
 
     #[test]
     fn accepts_valid_tchar_header_names() {
-        let raw = b"GET / HTTP/1.1\r\nX-My_Header.v2: ok\r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-My_Header.v2: ok\r\n\r\n";
         let req: Request = Request::parse(raw).unwrap();
         assert_eq!(req.header("X-My_Header.v2"), Some(&b"ok"[..]));
     }
@@ -789,32 +789,44 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn headers_returns_parsed_slice() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/html\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        let hdrs = req.headers();
+        assert_eq!(hdrs.len(), 2);
+        assert_eq!(hdrs[0].name(), b"Host");
+        assert_eq!(hdrs[0].value(), b"localhost");
+        assert_eq!(hdrs[1].name(), b"Accept");
+        assert_eq!(hdrs[1].value(), b"text/html");
+    }
+
+    #[test]
     fn custom_small_header_capacity_exact_fit() {
-        let raw = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nA: 1\r\n\r\n";
         let req: Request<'_, 2> = Request::parse(raw).unwrap();
         assert_eq!(req.header_count(), 2);
+        assert_eq!(req.header(RequestHeader::Host), Some(&b"localhost"[..]));
         assert_eq!(req.header("A"), Some(&b"1"[..]));
-        assert_eq!(req.header("B"), Some(&b"2"[..]));
     }
 
     #[test]
     fn too_many_headers_returns_error() {
-        let raw = b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nA: 1\r\nB: 2\r\n\r\n";
         let err = Request::<2>::parse(raw).unwrap_err();
         assert!(matches!(err, RequestError::TooManyHeaders));
     }
 
     #[test]
     fn custom_large_header_capacity() {
-        let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
-        for i in 0..64 {
+        let mut raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n".to_vec();
+        for i in 0..63 {
             raw.extend_from_slice(format!("X-H-{i}: v{i}\r\n").as_bytes());
         }
         raw.extend_from_slice(b"\r\n");
         let req: Request<'_, 64> = Request::parse(&raw).unwrap();
         assert_eq!(req.header_count(), 64);
         assert_eq!(req.header("X-H-0"), Some(&b"v0"[..]));
-        assert_eq!(req.header("X-H-63"), Some(&b"v63"[..]));
+        assert_eq!(req.header("X-H-62"), Some(&b"v62"[..]));
     }
 
     // -----------------------------------------------------------------------
@@ -872,6 +884,10 @@ mod tests {
             "malformed request line"
         );
         assert_eq!(
+            RequestError::MalformedRequestTarget.to_string(),
+            "request target contains invalid byte"
+        );
+        assert_eq!(
             RequestError::UnsupportedMethod.to_string(),
             "unsupported method"
         );
@@ -884,6 +900,47 @@ mod tests {
             RequestError::MalformedHeader.to_string(),
             "malformed header line"
         );
+        assert_eq!(
+            RequestError::MissingHostHeader.to_string(),
+            "missing required Host header"
+        );
+        assert_eq!(
+            RequestError::DuplicateHeader.to_string(),
+            "duplicate header not allowed"
+        );
+        assert_eq!(
+            RequestError::ConflictingHeaders.to_string(),
+            "conflicting Transfer-Encoding and Content-Length"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Security: Host header requirement (RFC 7230 §5.4)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn http11_requires_host_header() {
+        let raw = b"GET / HTTP/1.1\r\nAccept: text/html\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MissingHostHeader));
+    }
+
+    #[test]
+    fn http10_allows_missing_host() {
+        let raw = b"GET / HTTP/1.0\r\nAccept: text/html\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.header(RequestHeader::Host), None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Security: Transfer-Encoding / Content-Length conflict (RFC 7230 §3.3.3)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rejects_transfer_encoding_with_content_length() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::ConflictingHeaders));
     }
 
     #[test]

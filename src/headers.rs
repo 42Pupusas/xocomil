@@ -132,12 +132,13 @@ impl<'a> Header<'a> {
 
 /// HTTP request method.
 ///
-/// Currently only GET is supported. The enum exists so that the type system
-/// enforces method validation at parse time — a `Method` value is proof that
-/// the raw bytes were a recognised method.
+/// The enum exists so that the type system enforces method validation at
+/// parse time — a `Method` value is proof that the raw bytes were a
+/// recognised method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
+    Head,
 }
 
 impl Method {
@@ -147,6 +148,7 @@ impl Method {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Get => "GET",
+            Self::Head => "HEAD",
         }
     }
 
@@ -155,6 +157,7 @@ impl Method {
     pub(crate) const fn from_bytes(bytes: &[u8]) -> Option<Self> {
         match bytes {
             b"GET" => Some(Self::Get),
+            b"HEAD" => Some(Self::Head),
             _ => None,
         }
     }
@@ -374,6 +377,7 @@ pub enum ResponseHeader {
     ContentLength,
     CacheControl,
     Connection,
+    Date,
     Location,
     SetCookie,
     Vary,
@@ -393,6 +397,7 @@ impl ResponseHeader {
             Self::ContentLength => "Content-Length",
             Self::CacheControl => "Cache-Control",
             Self::Connection => "Connection",
+            Self::Date => "Date",
             Self::Location => "Location",
             Self::SetCookie => "Set-Cookie",
             Self::Vary => "Vary",
@@ -412,6 +417,7 @@ impl ResponseHeader {
             Self::ContentLength => b"Content-Length",
             Self::CacheControl => b"Cache-Control",
             Self::Connection => b"Connection",
+            Self::Date => b"Date",
             Self::Location => b"Location",
             Self::SetCookie => b"Set-Cookie",
             Self::Vary => b"Vary",
@@ -432,8 +438,14 @@ impl ResponseHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusCode {
     Ok,
+    MovedPermanently,
+    Found,
+    NotModified,
+    BadRequest,
+    Forbidden,
     NotFound,
     MethodNotAllowed,
+    InternalServerError,
     ServiceUnavailable,
 }
 
@@ -442,8 +454,14 @@ impl StatusCode {
     pub const fn code(self) -> u16 {
         match self {
             Self::Ok => 200,
+            Self::MovedPermanently => 301,
+            Self::Found => 302,
+            Self::NotModified => 304,
+            Self::BadRequest => 400,
+            Self::Forbidden => 403,
             Self::NotFound => 404,
             Self::MethodNotAllowed => 405,
+            Self::InternalServerError => 500,
             Self::ServiceUnavailable => 503,
         }
     }
@@ -452,8 +470,14 @@ impl StatusCode {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Ok => "OK",
+            Self::MovedPermanently => "Moved Permanently",
+            Self::Found => "Found",
+            Self::NotModified => "Not Modified",
+            Self::BadRequest => "Bad Request",
+            Self::Forbidden => "Forbidden",
             Self::NotFound => "Not Found",
             Self::MethodNotAllowed => "Method Not Allowed",
+            Self::InternalServerError => "Internal Server Error",
             Self::ServiceUnavailable => "Service Unavailable",
         }
     }
@@ -464,8 +488,14 @@ impl StatusCode {
     pub const fn status_line(self) -> &'static [u8] {
         match self {
             Self::Ok => b"HTTP/1.1 200 OK\r\n",
+            Self::MovedPermanently => b"HTTP/1.1 301 Moved Permanently\r\n",
+            Self::Found => b"HTTP/1.1 302 Found\r\n",
+            Self::NotModified => b"HTTP/1.1 304 Not Modified\r\n",
+            Self::BadRequest => b"HTTP/1.1 400 Bad Request\r\n",
+            Self::Forbidden => b"HTTP/1.1 403 Forbidden\r\n",
             Self::NotFound => b"HTTP/1.1 404 Not Found\r\n",
             Self::MethodNotAllowed => b"HTTP/1.1 405 Method Not Allowed\r\n",
+            Self::InternalServerError => b"HTTP/1.1 500 Internal Server Error\r\n",
             Self::ServiceUnavailable => b"HTTP/1.1 503 Service Unavailable\r\n",
         }
     }
