@@ -192,6 +192,145 @@ Connection: keep-alive\r\n\
 }
 
 // ---------------------------------------------------------------------------
+// HTTP methods: POST, PUT, DELETE, PATCH, OPTIONS
+// ---------------------------------------------------------------------------
+
+fn bench_parsing_post_content_length(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_post_content_length");
+
+    let raw = b"POST /api/users HTTP/1.1\r\n\
+Host: api.example.com\r\n\
+Content-Type: application/json\r\n\
+Content-Length: 27\r\n\
+Accept: application/json\r\n\
+Authorization: Bearer tok123\r\n\
+Connection: keep-alive\r\n\
+\r\n{\"name\":\"alice\",\"age\":30}___";
+
+    group.bench_function("ours", |b| {
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
+    });
+
+    group.bench_function("httparse", |b| {
+        b.iter(|| httparse_parse(black_box(raw)));
+    });
+
+    group.finish();
+}
+
+fn bench_parsing_post_chunked(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_post_chunked");
+
+    let raw = b"POST /upload HTTP/1.1\r\n\
+Host: api.example.com\r\n\
+Content-Type: application/octet-stream\r\n\
+Transfer-Encoding: chunked\r\n\
+Accept: */*\r\n\
+Connection: keep-alive\r\n\
+\r\n";
+
+    group.bench_function("ours", |b| {
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
+    });
+
+    group.bench_function("httparse", |b| {
+        b.iter(|| httparse_parse(black_box(raw)));
+    });
+
+    group.finish();
+}
+
+fn bench_parsing_put(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_put_request");
+
+    let raw = b"PUT /api/users/42 HTTP/1.1\r\n\
+Host: api.example.com\r\n\
+Content-Type: application/json\r\n\
+Content-Length: 31\r\n\
+Accept: application/json\r\n\
+If-Match: \"etag-abc\"\r\n\
+Authorization: Bearer tok123\r\n\
+Connection: keep-alive\r\n\
+\r\n";
+
+    group.bench_function("ours", |b| {
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
+    });
+
+    group.bench_function("httparse", |b| {
+        b.iter(|| httparse_parse(black_box(raw)));
+    });
+
+    group.finish();
+}
+
+fn bench_parsing_delete(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_delete_request");
+
+    let raw = b"DELETE /api/users/42 HTTP/1.1\r\n\
+Host: api.example.com\r\n\
+Authorization: Bearer tok123\r\n\
+Accept: application/json\r\n\
+Connection: keep-alive\r\n\
+\r\n";
+
+    group.bench_function("ours", |b| {
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
+    });
+
+    group.bench_function("httparse", |b| {
+        b.iter(|| httparse_parse(black_box(raw)));
+    });
+
+    group.finish();
+}
+
+fn bench_parsing_patch(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_patch_request");
+
+    let raw = b"PATCH /api/users/42 HTTP/1.1\r\n\
+Host: api.example.com\r\n\
+Content-Type: application/json\r\n\
+Content-Length: 16\r\n\
+Accept: application/json\r\n\
+Authorization: Bearer tok123\r\n\
+Connection: keep-alive\r\n\
+\r\n";
+
+    group.bench_function("ours", |b| {
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
+    });
+
+    group.bench_function("httparse", |b| {
+        b.iter(|| httparse_parse(black_box(raw)));
+    });
+
+    group.finish();
+}
+
+fn bench_parsing_options(c: &mut Criterion) {
+    let mut group = c.benchmark_group("parse_options_request");
+
+    let raw = b"OPTIONS /api/users HTTP/1.1\r\n\
+Host: api.example.com\r\n\
+Origin: https://app.example.com\r\n\
+Access-Control-Request-Method: POST\r\n\
+Access-Control-Request-Headers: Content-Type, Authorization\r\n\
+Connection: keep-alive\r\n\
+\r\n";
+
+    group.bench_function("ours", |b| {
+        b.iter(|| Request::<32>::parse(black_box(raw)).unwrap());
+    });
+
+    group.bench_function("httparse", |b| {
+        b.iter(|| httparse_parse(black_box(raw)));
+    });
+
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
 // Harness
 // ---------------------------------------------------------------------------
 
@@ -203,5 +342,11 @@ criterion_group!(
     bench_parsing_realistic_browser,
     bench_parsing_long_path,
     bench_header_access,
+    bench_parsing_post_content_length,
+    bench_parsing_post_chunked,
+    bench_parsing_put,
+    bench_parsing_delete,
+    bench_parsing_patch,
+    bench_parsing_options,
 );
 criterion_main!(benches);

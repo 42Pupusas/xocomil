@@ -1,15 +1,11 @@
 //! # xocomil
 //!
-//! A lightweight, zero-allocation HTTP/1.1 request parser and response writer
-//! for **GET and HEAD requests only**.
+//! A lightweight, zero-allocation HTTP/1.1 request parser and response writer.
 //!
-//! Designed for static file servers, reverse proxies, and read-only HTTP
-//! endpoints where every allocation counts. Methods other than GET and HEAD
-//! are rejected at parse time — this is not a general-purpose HTTP library.
-//!
-//! Request parsing borrows directly from the caller's read buffer, and
-//! response headers are serialized to a stack buffer — no heap allocations
-//! on the hot path.
+//! Supports the standard HTTP methods: GET, HEAD, POST, PUT, DELETE, PATCH,
+//! and OPTIONS. Request parsing borrows directly from the caller's read
+//! buffer, and response headers are serialized to a stack buffer — no heap
+//! allocations on the hot path.
 //!
 //! ## Parsing requests
 //!
@@ -48,6 +44,7 @@
 //! ```
 
 pub mod ascii;
+pub mod body;
 pub(crate) mod bytes;
 pub mod headers;
 pub mod request;

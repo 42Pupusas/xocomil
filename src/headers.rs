@@ -151,6 +151,11 @@ impl<'a> Header<'a> {
 pub enum Method {
     Get,
     Head,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Options,
 }
 
 impl Method {
@@ -161,7 +166,22 @@ impl Method {
         match self {
             Self::Get => "GET",
             Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
+            Self::Patch => "PATCH",
+            Self::Options => "OPTIONS",
         }
+    }
+
+    /// Returns `true` if the method can carry a request body.
+    ///
+    /// GET, HEAD, DELETE, and OPTIONS typically have no body.
+    /// POST, PUT, and PATCH expect one.
+    #[inline]
+    #[must_use]
+    pub const fn can_have_body(self) -> bool {
+        matches!(self, Self::Post | Self::Put | Self::Patch)
     }
 
     /// Try to parse a method from raw bytes.
@@ -170,6 +190,11 @@ impl Method {
         match bytes {
             b"GET" => Some(Self::Get),
             b"HEAD" => Some(Self::Head),
+            b"POST" => Some(Self::Post),
+            b"PUT" => Some(Self::Put),
+            b"DELETE" => Some(Self::Delete),
+            b"PATCH" => Some(Self::Patch),
+            b"OPTIONS" => Some(Self::Options),
             _ => None,
         }
     }

@@ -509,17 +509,60 @@ impl From<ReadError> for io::Error {
 
 /// Result of [`Request::read`]: the parsed request plus metadata about
 /// how many bytes were consumed from the reader.
+///
+/// Body bytes that arrived in the same read as the headers are stored
+/// in `prefetch` — pass them (along with the original reader) to
+/// [`stream_body_to`](Self::stream_body_to) to write the decoded body
+/// to any [`Write`](std::io::Write) destination.
 #[derive(Debug)]
 pub struct ReadRequest<'buf, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
     /// The parsed HTTP request.
     pub request: Request<'buf, MAX_HDRS>,
+    /// Body bytes already in the header buffer (from the read overshoot).
+    pub prefetch: &'buf [u8],
     /// Byte offset in the buffer where the request body begins
     /// (immediately after the `\r\n\r\n` header terminator).
     pub body_offset: usize,
-    /// Total number of bytes read into the buffer. Bytes in
-    /// `buf[body_offset..bytes_read]` are the start of the body
-    /// (if any) that arrived in the same read as the headers.
+    /// Total number of bytes read into the buffer.
     pub bytes_read: usize,
+}
+
+impl<const MAX_HDRS: usize> ReadRequest<'_, MAX_HDRS> {
+    /// Stream the request body from `reader` to `writer`.
+    ///
+    /// Writes any body bytes already in the header buffer (the prefetch),
+    /// then continues reading from `reader` and writing decoded body data
+    /// to `writer`. For chunked Transfer-Encoding, chunk framing is
+    /// stripped on the fly — only decoded data reaches the writer.
+    ///
+    /// Returns the number of decoded body bytes written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BodyError`](crate::body::BodyError) if the body is
+    /// malformed or the connection closes prematurely.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xocomil::request::Request;
+    ///
+    /// let raw = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
+    /// let mut buf = [0u8; 1024];
+    /// let rr = Request::<32>::read(&raw[..], &mut buf).unwrap();
+    ///
+    /// let mut body = Vec::new();
+    /// let n = rr.stream_body_to(&mut &b""[..], &mut body).unwrap();
+    /// assert_eq!(body, b"hello");
+    /// assert_eq!(n, 5);
+    /// ```
+    pub fn stream_body_to(
+        &self,
+        reader: &mut impl Read,
+        writer: &mut impl io::Write,
+    ) -> Result<u64, crate::body::BodyError> {
+        crate::body::stream_body(reader, writer, self.prefetch, self.request.body_kind())
+    }
 }
 
 /// Parsed HTTP/1.1 request (headers only — body is NOT consumed).
@@ -638,6 +681,45 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         &self.headers[..self.header_count]
     }
 
+    /// Returns the Content-Length value if the header is present and valid.
+    ///
+    /// Parses the decimal value directly from the header bytes — no UTF-8
+    /// conversion or allocation. Returns `None` if the header is absent
+    /// or contains a non-numeric value.
+    #[inline]
+    #[must_use]
+    pub fn content_length(&self) -> Option<u64> {
+        let value = self.header(RequestHeader::ContentLength)?;
+        if value.is_empty() {
+            return None;
+        }
+        let mut n: u64 = 0;
+        for &b in value {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            n = n.checked_mul(10)?.checked_add(u64::from(d))?;
+        }
+        Some(n)
+    }
+
+    /// Returns how the request body is framed.
+    ///
+    /// Inspects Transfer-Encoding and Content-Length headers to determine
+    /// whether the body uses chunked encoding, a known length, or is absent.
+    #[inline]
+    #[must_use]
+    pub fn body_kind(&self) -> crate::body::BodyKind {
+        use crate::body::BodyKind;
+
+        if self.header(RequestHeader::TransferEncoding).is_some() {
+            return BodyKind::Chunked;
+        }
+        self.content_length()
+            .map_or(BodyKind::None, BodyKind::ContentLength)
+    }
+
     /// Read HTTP headers from a reader into the caller-provided buffer.
     /// Returns a [`ReadRequest`] containing the parsed request, the byte
     /// offset where the body begins, and the total bytes read.
@@ -703,6 +785,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         })?;
         Ok(ReadRequest {
             request,
+            prefetch: &buf[header_end..filled],
             body_offset: header_end,
             bytes_read: filled,
         })
@@ -829,10 +912,11 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             return Err(RequestError::ConflictingHeaders);
         }
 
-        // GET and HEAD have no defined body semantics. A Transfer-Encoding
-        // header on these methods is a smuggling vector: a proxy may forward
-        // the TE header while the origin ignores the body, causing desync.
-        if has_te && matches!(method, Method::Get | Method::Head) {
+        // Methods without body semantics should not carry Transfer-Encoding.
+        // A TE header on these methods is a smuggling vector: a proxy may
+        // forward the TE header while the origin ignores the body, causing
+        // desync.
+        if has_te && !method.can_have_body() {
             return Err(RequestError::ConflictingHeaders);
         }
 
@@ -1100,10 +1184,28 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_methods() {
-        for method in [b"POST" as &[u8], b"PUT", b"DELETE", b"PATCH", b"OPTIONS"] {
-            let raw = [method, b" /path HTTP/1.1\r\n\r\n"].concat();
+        for method in [b"CONNECT" as &[u8], b"TRACE", b"FOOBAR"] {
+            let raw = [method, b" /path HTTP/1.1\r\nHost: localhost\r\n\r\n"].concat();
             let err = Request::<DEFAULT_MAX_HEADERS>::parse(&raw).unwrap_err();
             assert!(matches!(err, RequestError::UnsupportedMethod));
+        }
+    }
+
+    #[test]
+    fn parse_all_methods() {
+        let cases: &[(&[u8], Method)] = &[
+            (b"GET", Method::Get),
+            (b"HEAD", Method::Head),
+            (b"POST", Method::Post),
+            (b"PUT", Method::Put),
+            (b"DELETE", Method::Delete),
+            (b"PATCH", Method::Patch),
+            (b"OPTIONS", Method::Options),
+        ];
+        for (method_bytes, expected) in cases {
+            let raw = [*method_bytes, b" /path HTTP/1.1\r\nHost: localhost\r\n\r\n"].concat();
+            let req: Request = Request::parse(&raw).unwrap();
+            assert_eq!(req.method(), *expected);
         }
     }
 
@@ -1300,17 +1402,14 @@ mod tests {
     }
 
     #[test]
-    fn read_returns_body_offset() {
+    fn read_returns_body_offset_and_prefetch() {
         let data = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\nbody data here";
         let mut cursor = std::io::Cursor::new(&data[..]);
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
         let result: ReadRequest = Request::read(&mut cursor, &mut buf).unwrap();
         let header_len = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".len();
         assert_eq!(result.body_offset, header_len);
-        // Extract offsets before releasing the borrow on buf.
-        let (body_off, bytes_read) = (result.body_offset, result.bytes_read);
-        let _ = result;
-        assert_eq!(&buf[body_off..bytes_read], b"body data here");
+        assert_eq!(result.prefetch, b"body data here");
     }
 
     #[test]
@@ -1423,17 +1522,36 @@ mod tests {
     }
 
     #[test]
-    fn rejects_transfer_encoding_on_get() {
-        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::ConflictingHeaders));
+    fn rejects_transfer_encoding_on_bodyless_methods() {
+        for method in [b"GET" as &[u8], b"HEAD", b"DELETE", b"OPTIONS"] {
+            let raw = [
+                method,
+                b" / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+            ]
+            .concat();
+            let err = Request::<DEFAULT_MAX_HEADERS>::parse(&raw).unwrap_err();
+            assert!(
+                matches!(err, RequestError::ConflictingHeaders),
+                "{} should reject Transfer-Encoding",
+                std::str::from_utf8(method).unwrap()
+            );
+        }
     }
 
     #[test]
-    fn rejects_transfer_encoding_on_head() {
-        let raw = b"HEAD / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
-        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::ConflictingHeaders));
+    fn allows_transfer_encoding_on_body_methods() {
+        for method in [b"POST" as &[u8], b"PUT", b"PATCH"] {
+            let raw = [
+                method,
+                b" / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+            ]
+            .concat();
+            let req: Request = Request::parse(&raw).unwrap();
+            assert_eq!(
+                req.header(RequestHeader::TransferEncoding),
+                Some(&b"chunked"[..])
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1475,5 +1593,123 @@ mod tests {
     fn error_converts_to_io_error() {
         let io_err: std::io::Error = RequestError::UnsupportedMethod.into();
         assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    // -----------------------------------------------------------------------
+    // content_length() and body_kind()
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn content_length_present() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.content_length(), Some(42));
+    }
+
+    #[test]
+    fn content_length_zero() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.content_length(), Some(0));
+    }
+
+    #[test]
+    fn content_length_absent() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.content_length(), None);
+    }
+
+    #[test]
+    fn body_kind_none_for_get() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.body_kind(), crate::body::BodyKind::None);
+    }
+
+    #[test]
+    fn body_kind_content_length() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.body_kind(), crate::body::BodyKind::ContentLength(5));
+    }
+
+    #[test]
+    fn body_kind_chunked() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.body_kind(), crate::body::BodyKind::Chunked);
+    }
+
+    // -----------------------------------------------------------------------
+    // stream_body_to()
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn stream_body_get_no_body() {
+        let data = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let mut buf = [0u8; 1024];
+        let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+
+        let mut body = Vec::new();
+        let n = rr.stream_body_to(&mut &b""[..], &mut body).unwrap();
+        assert_eq!(n, 0);
+        assert!(body.is_empty());
+    }
+
+    #[test]
+    fn stream_body_content_length_all_in_prefetch() {
+        let data = b"POST /api HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
+        let mut buf = [0u8; 1024];
+        let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+        assert_eq!(rr.request.method(), Method::Post);
+        assert_eq!(rr.prefetch, b"hello");
+
+        let mut body = Vec::new();
+        let n = rr.stream_body_to(&mut &b""[..], &mut body).unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(body, b"hello");
+    }
+
+    #[test]
+    fn stream_body_content_length_from_reader() {
+        // Only headers in the buffer, body comes from reader.
+        let data = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\n";
+        let mut buf = [0u8; 1024];
+        let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+        assert!(rr.prefetch.is_empty());
+
+        let mut body = Vec::new();
+        let n = rr
+            .stream_body_to(&mut &b"hello world"[..], &mut body)
+            .unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(body, b"hello world");
+    }
+
+    #[test]
+    fn stream_body_chunked() {
+        let data = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut buf = [0u8; 1024];
+        let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+
+        let chunks = &b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"[..];
+        let mut body = Vec::new();
+        let n = rr.stream_body_to(&mut &*chunks, &mut body).unwrap();
+        assert_eq!(n, 11);
+        assert_eq!(body, b"hello world");
+    }
+
+    #[test]
+    fn stream_body_to_file_like_writer() {
+        // Demonstrate streaming to any Write — here, io::sink().
+        let data = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
+        let mut buf = [0u8; 1024];
+        let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+
+        let n = rr
+            .stream_body_to(&mut &b""[..], &mut std::io::sink())
+            .unwrap();
+        assert_eq!(n, 5);
     }
 }
