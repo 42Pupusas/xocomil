@@ -149,6 +149,18 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
                 "response header value contains forbidden byte (NUL, CR, or LF)",
             ));
         }
+        // Reject duplicate Content-Length headers — ambiguous framing that
+        // downstream parsers may resolve inconsistently.
+        if name_bytes.eq_ignore_ascii_case(b"Content-Length") {
+            for i in 0..self.header_count {
+                if self.headers[i].name().eq_ignore_ascii_case(b"Content-Length") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "duplicate Content-Length header",
+                    ));
+                }
+            }
+        }
         self.headers[self.header_count] = Header::new(name_bytes, value);
         self.header_count += 1;
         Ok(self)
@@ -250,19 +262,49 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     /// Returns `io::Error` if writing or reading fails, or if neither
     /// `Content-Length` nor `Transfer-Encoding` is set.
     pub fn write_streaming(self, writer: &mut impl Write, body: &mut impl Read) -> io::Result<()> {
-        let has_framing = (0..self.header_count).any(|i| {
+        let mut content_length: Option<u64> = None;
+        let mut has_transfer_encoding = false;
+
+        for i in 0..self.header_count {
             let name = self.headers[i].name();
-            name.eq_ignore_ascii_case(b"Content-Length")
-                || name.eq_ignore_ascii_case(b"Transfer-Encoding")
-        });
-        if !has_framing {
+            if name.eq_ignore_ascii_case(b"Content-Length") {
+                let val = std::str::from_utf8(self.headers[i].value())
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok());
+                content_length = Some(val.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Content-Length is not a valid integer",
+                    )
+                })?);
+            } else if name.eq_ignore_ascii_case(b"Transfer-Encoding") {
+                has_transfer_encoding = true;
+            }
+        }
+
+        if content_length.is_none() && !has_transfer_encoding {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "streaming response requires Content-Length or Transfer-Encoding header",
             ));
         }
+
         self.write_headers_to(writer)?;
-        io::copy(body, writer)?;
+
+        // When Content-Length is set, limit the reader to exactly that many
+        // bytes to prevent writing more data than declared (response desync).
+        if let Some(limit) = content_length {
+            let copied = io::copy(&mut body.take(limit), writer)?;
+            if copied < limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "body reader produced fewer bytes than Content-Length",
+                ));
+            }
+        } else {
+            io::copy(body, writer)?;
+        }
+
         Ok(())
     }
 }
@@ -632,5 +674,67 @@ mod tests {
             .write_streaming(&mut out, &mut reader)
             .unwrap();
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn streaming_limits_body_to_content_length() {
+        // Reader has 10 bytes but Content-Length says 4
+        let mut reader = &b"bodySECRET"[..];
+        let mut out = Vec::new();
+        Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"4")
+            .unwrap()
+            .write_streaming(&mut out, &mut reader)
+            .unwrap();
+        let resp = String::from_utf8(out).unwrap();
+        assert!(resp.ends_with("body"));
+        assert!(!resp.contains("SECRET"));
+    }
+
+    #[test]
+    fn streaming_rejects_short_body() {
+        // Reader has 2 bytes but Content-Length says 10
+        let mut reader = &b"hi"[..];
+        let mut out = Vec::new();
+        let err = Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"10")
+            .unwrap()
+            .write_streaming(&mut out, &mut reader)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn streaming_rejects_invalid_content_length() {
+        let mut reader = &b"body"[..];
+        let mut out = Vec::new();
+        let err = Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"not-a-number")
+            .unwrap()
+            .write_streaming(&mut out, &mut reader)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    // -----------------------------------------------------------------------
+    // Duplicate Content-Length prevention
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rejects_duplicate_content_length_header() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"5")
+            .unwrap()
+            .header("Content-Length", b"10");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_content_length_case_insensitive() {
+        let result = Response::<16>::new(StatusCode::Ok)
+            .header("Content-Length", b"5")
+            .unwrap()
+            .header("content-length", b"5");
+        assert!(result.is_err());
     }
 }

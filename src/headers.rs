@@ -311,7 +311,7 @@ impl RequestHeader {
                     return Some(Self::AcceptLanguage);
                 }
             }
-            18 => {
+            17 => {
                 if bytes.eq_ignore_ascii_case(b"If-Modified-Since") {
                     return Some(Self::IfModifiedSince);
                 }

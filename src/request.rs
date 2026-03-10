@@ -325,16 +325,27 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
 
         let method = Method::from_bytes(method_bytes).ok_or(RequestError::UnsupportedMethod)?;
 
-        let version_bytes = &rest[second_space + 1..];
-        let version =
-            HttpVersion::from_bytes(version_bytes).ok_or(RequestError::UnsupportedHttpVersion)?;
-
         let path = &request_line[first_space + 1..first_space + 1 + second_space];
+
+        // Reject empty paths and paths with leading/trailing spaces.
+        // A leading space would indicate a double-space in the request line
+        // (e.g. "GET  /path"), which causes path interpretation differences
+        // between parsers — a classic routing-level security issue.
+        if path.is_empty()
+            || path[0] == b' '
+            || path[path.len() - 1] == b' '
+        {
+            return Err(RequestError::MalformedRequestTarget);
+        }
 
         // Reject control characters in the request target (RFC 7230 §3.1.1).
         if !path.is_valid_request_target() {
             return Err(RequestError::MalformedRequestTarget);
         }
+
+        let version_bytes = &rest[second_space + 1..];
+        let version =
+            HttpVersion::from_bytes(version_bytes).ok_or(RequestError::UnsupportedHttpVersion)?;
 
         let mut headers = [Header::EMPTY; MAX_HDRS];
         let mut known = [u8::MAX; RequestHeader::COUNT];
@@ -409,6 +420,13 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         // RFC 7230 §3.3.3: reject requests with both Transfer-Encoding
         // and Content-Length, as this is a classic request smuggling vector.
         if has_transfer_encoding && has_content_length {
+            return Err(RequestError::ConflictingHeaders);
+        }
+
+        // GET and HEAD have no defined body semantics. A Transfer-Encoding
+        // header on these methods is a smuggling vector: a proxy may forward
+        // the TE header while the origin ignores the body, causing desync.
+        if has_transfer_encoding && matches!(method, Method::Get | Method::Head) {
             return Err(RequestError::ConflictingHeaders);
         }
 
@@ -999,6 +1017,55 @@ mod tests {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
         assert!(matches!(err, RequestError::DuplicateHeader));
+    }
+
+    #[test]
+    fn rejects_transfer_encoding_on_get() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::ConflictingHeaders));
+    }
+
+    #[test]
+    fn rejects_transfer_encoding_on_head() {
+        let raw = b"HEAD / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::ConflictingHeaders));
+    }
+
+    // -----------------------------------------------------------------------
+    // Security: request line double-space / path confusion
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rejects_double_space_in_request_line() {
+        let raw = b"GET  /path HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::MalformedRequestTarget));
+    }
+
+    #[test]
+    fn rejects_trailing_space_in_path() {
+        let raw = b"GET /path  HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(
+            err,
+            RequestError::MalformedRequestTarget | RequestError::UnsupportedHttpVersion
+        ));
+    }
+
+    // -----------------------------------------------------------------------
+    // O(1) lookup: If-Modified-Since regression
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn if_modified_since_o1_lookup() {
+        let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nIf-Modified-Since: Sat, 29 Oct 2024 19:43:31 GMT\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(
+            req.header(RequestHeader::IfModifiedSince),
+            Some(&b"Sat, 29 Oct 2024 19:43:31 GMT"[..])
+        );
     }
 
     #[test]
