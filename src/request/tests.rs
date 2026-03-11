@@ -812,7 +812,7 @@ fn body_kind_chunked() {
 fn stream_body_get_no_body() {
     let data = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
     let mut buf = [0u8; 1024];
-    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&mut &data[..], &mut buf).unwrap();
 
     let mut body = Vec::new();
     let n = rr.stream_body_to(&mut &b""[..], &mut body).unwrap();
@@ -824,7 +824,7 @@ fn stream_body_get_no_body() {
 fn stream_body_content_length_all_in_prefetch() {
     let data = b"POST /api HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
     let mut buf = [0u8; 1024];
-    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&mut &data[..], &mut buf).unwrap();
     assert_eq!(rr.request().method(), Method::Post);
     assert_eq!(rr.prefetch(), b"hello");
 
@@ -839,7 +839,7 @@ fn stream_body_content_length_from_reader() {
     // Only headers in the buffer, body comes from reader.
     let data = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\n";
     let mut buf = [0u8; 1024];
-    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&mut &data[..], &mut buf).unwrap();
     assert!(rr.prefetch().is_empty());
 
     let mut body = Vec::new();
@@ -854,7 +854,7 @@ fn stream_body_content_length_from_reader() {
 fn stream_body_chunked() {
     let data = b"POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n";
     let mut buf = [0u8; 1024];
-    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&mut &data[..], &mut buf).unwrap();
 
     let chunks = &b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"[..];
     let mut body = Vec::new();
@@ -868,7 +868,7 @@ fn stream_body_to_file_like_writer() {
     // Demonstrate streaming to any Write — here, io::sink().
     let data = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
     let mut buf = [0u8; 1024];
-    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
+    let rr = Request::<DEFAULT_MAX_HEADERS>::read(&mut &data[..], &mut buf).unwrap();
 
     let n = rr
         .stream_body_to(&mut &b""[..], &mut std::io::sink())

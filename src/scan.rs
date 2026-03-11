@@ -77,8 +77,8 @@ macro_rules! impl_bitmask_scan_header_line {
     () => {
         /// Safety: all SIMD loads stay within `buf[i..i+16]`
         /// where `i + 16 <= buf.len()`.
+        #[cfg_attr(target_feature = "ssse3", target_feature(enable = "ssse3"))]
         #[inline]
-        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
         pub(super) unsafe fn scan_header_line(
             buf: &[u8],
         ) -> Result<HeaderLineSpan, ParseErrorKind> {
@@ -349,8 +349,9 @@ mod neon {
                         }
                     }
                     // vmaxvq_u8 detected a match, so we must have found it
-                    // and returned/errored above. If not, there is a logic
-                    // error — fall through to scalar as a safety net.
+                    // and returned/errored above. If we reach here, there is
+                    // a disagreement between NEON and scalar — a logic bug.
+                    debug_assert!(false, "NEON vmaxvq_u8 detected CR/LF/NUL but scalar scan did not find it at offset {i}");
                     return scan_header_line_scalar(buf, i, colon_pos);
                 }
 
@@ -385,9 +386,9 @@ mod wasm_simd {
 pub fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, ParseErrorKind> {
     #[cfg(target_arch = "x86_64")]
     {
-        // Safety: SSSE3 is available on all x86-64 CPUs since 2006 (Intel Core)
-        // and 2011 (AMD Bulldozer). The target_feature attribute on
-        // scan_header_line enables SSSE3 codegen for pshufb TCHAR validation.
+        // Safety: uses SSE2 intrinsics (baseline x86-64) for byte scanning.
+        // TCHAR validation uses SSSE3 pshufb or scalar table lookup,
+        // selected at compile time via cfg(target_feature = "ssse3").
         unsafe { sse2::scan_header_line(buf) }
     }
     #[cfg(target_arch = "aarch64")]

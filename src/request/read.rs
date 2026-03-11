@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io::{self, BufRead};
 
 use crate::bytes::ByteSearch;
 use crate::error::{Error, ParseErrorKind, ReadError};
@@ -82,7 +82,7 @@ impl<'buf, const MAX_HDRS: usize> ReadRequest<'buf, MAX_HDRS> {
     ///
     /// let raw = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
     /// let mut buf = [0u8; 1024];
-    /// let rr = Request::<32>::read(&raw[..], &mut buf).unwrap();
+    /// let rr = Request::<32>::read(&mut &raw[..], &mut buf).unwrap();
     ///
     /// let mut body = Vec::new();
     /// let n = rr.stream_body_to(&mut &b""[..], &mut body).unwrap();
@@ -152,9 +152,12 @@ impl<'buf, const MAX_HDRS: usize> ReadRequest<'buf, MAX_HDRS> {
 }
 
 impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
-    /// Read HTTP headers from a reader into the caller-provided buffer.
+    /// Read HTTP headers from a buffered reader into the caller-provided buffer.
     /// Returns a [`ReadRequest`] containing the parsed request, the byte
     /// offset where the body begins, and the total bytes read.
+    ///
+    /// Takes `impl BufRead` so the same buffered reader can be reused for
+    /// body streaming without losing data buffered during header reading.
     ///
     /// Any body bytes that arrived in the same read as the headers are
     /// available in `buf[result.body_offset..result.bytes_read]`.
@@ -176,7 +179,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     /// This allows callers to inspect partial data for logging or to
     /// reuse the connection after draining bad input.
     pub fn read<const BUF_SIZE: usize>(
-        mut reader: impl Read,
+        reader: &mut impl BufRead,
         buf: &'buf mut [u8; BUF_SIZE],
     ) -> Result<ReadRequest<'buf, MAX_HDRS>, ReadError> {
         let mut filled = 0;
@@ -189,14 +192,14 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
                 });
             }
 
-            let n = match reader.read(&mut buf[filled..]) {
-                Ok(0) => {
+            let available = match reader.fill_buf() {
+                Ok([]) => {
                     return Err(ReadError {
                         error: ParseErrorKind::ConnectionClosed.into(),
                         bytes_read: filled,
                     });
                 }
-                Ok(n) => n,
+                Ok(b) => b,
                 Err(e) => {
                     return Err(ReadError {
                         error: Error::Io(e),
@@ -204,6 +207,9 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
                     });
                 }
             };
+            let n = available.len().min(BUF_SIZE - filled);
+            buf[filled..filled + n].copy_from_slice(&available[..n]);
+            reader.consume(n);
             filled += n;
 
             let search_start = filled.saturating_sub(n + 3);

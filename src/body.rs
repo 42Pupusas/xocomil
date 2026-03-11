@@ -26,7 +26,7 @@
 //!
 //! let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello";
 //! let mut buf = [0u8; 1024];
-//! let rr = Request::<32>::read(&raw[..], &mut buf).unwrap();
+//! let rr = Request::<32>::read(&mut &raw[..], &mut buf).unwrap();
 //!
 //! let mut body = Vec::new();
 //! rr.stream_body_to(&mut &b""[..], &mut body).unwrap();
@@ -285,15 +285,23 @@ fn stream_chunked<const CHUNK_LINE_BUF: usize>(
             return Err(Error::from(BodyErrorKind::BodyTooLarge));
         }
 
-        // `Take` borrows `&mut source` and reads through the underlying
-        // `BufRead`, preserving buffer state.  The `Take` wrapper is dropped
-        // at the end of each iteration but the `BufRead`'s internal buffer
-        // is not lost — only the byte-limit bookkeeping is discarded.
-        let copied = io::copy(&mut source.take(chunk_size), writer).map_err(map_io_err)?;
-        if copied < chunk_size {
-            return Err(Error::from(BodyErrorKind::UnexpectedEof));
+        // Use fill_buf/consume directly instead of io::copy, which
+        // allocates an 8 KiB internal buffer. For small chunks (common in
+        // server-sent events and real-world chunked encoding), this avoids
+        // the intermediate buffer entirely.
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            let buf = source.fill_buf().map_err(map_io_err)?;
+            if buf.is_empty() {
+                return Err(Error::from(BodyErrorKind::UnexpectedEof));
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let n = (buf.len() as u64).min(remaining) as usize;
+            writer.write_all(&buf[..n]).map_err(map_io_err)?;
+            source.consume(n);
+            remaining -= n as u64;
         }
-        total += copied;
+        total += chunk_size;
 
         // Verify and consume trailing \r\n after chunk data.
         let cr = read_byte(source)?;

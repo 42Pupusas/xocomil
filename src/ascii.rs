@@ -102,6 +102,36 @@ impl std::ops::Add<u8> for HttpChar {
 }
 
 // ---------------------------------------------------------------------------
+// Content-Length parsing (shared between request and response)
+// ---------------------------------------------------------------------------
+
+/// Parse a Content-Length header value as a decimal u64.
+/// Returns `None` for empty, non-numeric, or overflowing values.
+///
+/// Leading zeros are rejected (e.g. `007`). Some intermediary proxies
+/// interpret leading-zero values as octal, creating a request smuggling
+/// vector where different parties disagree on the body length.
+#[inline]
+pub(crate) fn parse_content_length(value: &[u8]) -> Option<u64> {
+    if value.is_empty() {
+        return None;
+    }
+    // Reject leading zeros — ambiguous between decimal and octal.
+    if value.len() > 1 && value[0] == b'0' {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &b in value {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u64::from(d))?;
+    }
+    Some(n)
+}
+
+// ---------------------------------------------------------------------------
 // Symmetric PartialEq<u8> — allows `byte == HttpChar::CarriageReturn` and vice versa
 // ---------------------------------------------------------------------------
 

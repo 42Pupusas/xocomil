@@ -296,9 +296,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
             )
         })?;
 
-        let limit = std::str::from_utf8(self.headers[content_length].value())
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
+        let limit = crate::ascii::parse_content_length(self.headers[content_length].value())
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,

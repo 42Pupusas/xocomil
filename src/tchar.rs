@@ -28,9 +28,19 @@ pub(crate) static TABLE: [bool; 256] = {
 /// `LO_NIBBLES[lo]` gives a bitmask of valid high-nibble values for that
 /// low nibble. `HI_NIBBLES[hi]` gives the single bit for that high nibble.
 /// `LO_NIBBLES[lo] & HI_NIBBLES[hi] != 0` iff the byte is a valid TCHAR.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "ssse3"),
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 const LO_NIBBLES: [u8; 16] = [
     0xE8, 0xFC, 0xF8, 0xFC, 0xFC, 0xFC, 0xFC, 0xFC, 0xF8, 0xF8, 0xF4, 0x54, 0xD0, 0x54, 0xF4, 0x70,
 ];
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "ssse3"),
+    target_arch = "aarch64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 const HI_NIBBLES: [u8; 16] = [
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
@@ -100,11 +110,11 @@ pub(crate) trait TcharCheck {
 // x86-64: SSSE3 pshufb
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) struct Ssse3;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 impl TcharCheck for Ssse3 {
     #[inline]
     unsafe fn mask16(ptr: *const u8) -> u32 {
@@ -113,7 +123,7 @@ impl TcharCheck for Ssse3 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 #[target_feature(enable = "ssse3")]
 #[inline]
 #[allow(clippy::cast_sign_loss)]
@@ -143,6 +153,28 @@ unsafe fn ssse3_mask16(ptr: *const u8) -> u32 {
         (!_mm_movemask_epi8(invalid)) as u32 & 0xFFFF
     }
 }
+
+/// Scalar TCHAR mask for x86-64 CPUs without SSSE3 (pre-2006 Intel,
+/// pre-2011 AMD). Used when compiling without `-C target-feature=+ssse3`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) struct Sse2Only;
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
+impl TcharCheck for Sse2Only {
+    #[inline]
+    unsafe fn mask16(ptr: *const u8) -> u32 {
+        let mut m = 0u32;
+        for i in 0..16 {
+            // Safety: caller guarantees `ptr` is valid for 16 bytes.
+            if TABLE[unsafe { *ptr.add(i) } as usize] {
+                m |= 1 << i;
+            }
+        }
+        m
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // aarch64: NEON vqtbl1q_u8
@@ -259,9 +291,13 @@ impl TcharCheck for Scalar {
 // Dispatch alias — resolves to the best implementation for the target.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
 #[allow(clippy::redundant_pub_crate)]
 pub(crate) type Arch = Ssse3;
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "ssse3")))]
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) type Arch = Sse2Only;
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) type Arch = Neon;
