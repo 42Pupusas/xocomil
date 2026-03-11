@@ -68,3 +68,24 @@ pub mod response;
 pub(crate) mod validate;
 
 pub use error::{BodyErrorKind, Error, ParseErrorKind, ReadError};
+
+// Static assertions: all public types are Send + Sync.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    #[allow(unused)]
+    const fn assertions() {
+        assert_send_sync::<Error>();
+        assert_send_sync::<ParseErrorKind>();
+        assert_send_sync::<BodyErrorKind>();
+        assert_send_sync::<ReadError>();
+        assert_send_sync::<request::Request<'_>>();
+        assert_send_sync::<request::ReadRequest<'_>>();
+        assert_send_sync::<response::Response<'_>>();
+        assert_send_sync::<body::RequestBody<'_>>();
+        assert_send_sync::<body::BodyKind>();
+        assert_send_sync::<headers::Method>();
+        assert_send_sync::<headers::HttpVersion>();
+        assert_send_sync::<headers::Header<'_>>();
+        assert_send_sync::<headers::StatusCode>();
+    }
+};

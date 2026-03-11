@@ -157,6 +157,7 @@ impl<'a> Header<'a> {
 ///   semantics entirely (the server becomes a TCP relay) and is out of
 ///   scope for a request parser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Method {
     Get,
     Head,
@@ -218,6 +219,7 @@ impl Method {
 /// A parsed `HttpVersion` is proof that the request line contained a
 /// recognised version string. Only HTTP/1.0 and HTTP/1.1 are accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HttpVersion {
     Http10,
     Http11,

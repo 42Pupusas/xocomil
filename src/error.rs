@@ -165,6 +165,18 @@ impl From<io::Error> for Error {
     }
 }
 
+impl From<ParseErrorKind> for Error {
+    fn from(k: ParseErrorKind) -> Self {
+        Self::Parse(k)
+    }
+}
+
+impl From<BodyErrorKind> for Error {
+    fn from(k: BodyErrorKind) -> Self {
+        Self::Body(k)
+    }
+}
+
 impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
         match e {

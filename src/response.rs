@@ -106,11 +106,8 @@ pub struct Response<'resp, const MAX_HDRS: usize = DEFAULT_MAX_RESPONSE_HEADERS>
     status: StatusCode,
     headers: [Header<'resp>; MAX_HDRS],
     header_count: usize,
-    /// Index of the Content-Length header in `headers`, or `usize::MAX` if
-    /// absent. Uses a `usize::MAX` sentinel instead of `Option<usize>`
-    /// because `new()` is `const fn` and `Option` methods like `is_some()`
-    /// are not yet const-stable in our MSRV.
-    content_length_idx: usize,
+    /// Index of the Content-Length header in `headers`, or `None` if absent.
+    content_length_idx: Option<usize>,
 }
 
 impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
@@ -120,14 +117,8 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
             status,
             headers: [Header::EMPTY; MAX_HDRS],
             header_count: 0,
-            content_length_idx: usize::MAX,
+            content_length_idx: None,
         }
-    }
-
-    /// Returns `true` if a `Content-Length` header has been set.
-    #[inline]
-    const fn has_content_length(&self) -> bool {
-        self.content_length_idx != usize::MAX
     }
 
     /// Add a header to the response.
@@ -165,13 +156,13 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
         // Reject duplicate Content-Length headers — ambiguous framing that
         // downstream parsers may resolve inconsistently. O(1) via index.
         if name_bytes.eq_ignore_ascii_case(b"Content-Length") {
-            if self.has_content_length() {
+            if self.content_length_idx.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "duplicate Content-Length header",
                 ));
             }
-            self.content_length_idx = self.header_count;
+            self.content_length_idx = Some(self.header_count);
         }
         self.headers[self.header_count] = Header::new(name_bytes, value);
         self.header_count += 1;
@@ -224,9 +215,9 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     /// manually-set `Content-Length` does not match the body length.
     pub fn write(self, writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
         // Validate Content-Length mismatch before writing anything. O(1) via stored index.
-        if self.has_content_length() {
+        if let Some(cl_idx) = self.content_length_idx {
             let expected = format_usize(body.len());
-            if self.headers[self.content_length_idx].value() != expected.as_bytes() {
+            if self.headers[cl_idx].value() != expected.as_bytes() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Content-Length header does not match body length",
@@ -238,7 +229,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
         self.write_status_and_headers(writer)?;
 
         // Auto Content-Length when not manually set
-        if !self.has_content_length() {
+        if self.content_length_idx.is_none() {
             writer.write_all(b"Content-Length: ")?;
             writer.write_all(format_usize(body.len()).as_bytes())?;
             writer.write_all(b"\r\n")?;
@@ -270,8 +261,8 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
         let mut has_transfer_encoding = false;
 
         // O(1) Content-Length lookup via stored index.
-        if self.has_content_length() {
-            let val = std::str::from_utf8(self.headers[self.content_length_idx].value())
+        if let Some(cl_idx) = self.content_length_idx {
+            let val = std::str::from_utf8(self.headers[cl_idx].value())
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok());
             content_length = Some(val.ok_or_else(|| {

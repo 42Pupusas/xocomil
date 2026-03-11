@@ -33,7 +33,6 @@
 //! // (In practice the reader would be a BufReader<TcpStream>)
 //! ```
 
-use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 
 use crate::ascii::HttpChar;
@@ -55,72 +54,15 @@ pub enum BodyKind {
     Chunked,
 }
 
-// ---------------------------------------------------------------------------
-// BodyError
-// ---------------------------------------------------------------------------
-
-/// Errors that can occur during body reading or chunked decoding.
-#[derive(Debug)]
-pub(crate) enum BodyError {
-    /// An I/O error from the underlying reader or writer.
-    Io(io::Error),
-    /// The body exceeds the provided buffer size.
-    BodyTooLarge,
-    /// The connection closed before the complete body was received.
-    UnexpectedEof,
-    /// A chunk size line contains invalid hex digits.
-    InvalidChunkSize,
-    /// Chunked encoding is structurally invalid (missing CRLF, etc.).
-    MalformedChunkedEncoding,
-}
-
-impl fmt::Display for BodyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(e) => write!(f, "{e}"),
-            Self::BodyTooLarge => write!(f, "body exceeds buffer size"),
-            Self::UnexpectedEof => write!(f, "connection closed before body complete"),
-            Self::InvalidChunkSize => write!(f, "invalid chunk size"),
-            Self::MalformedChunkedEncoding => write!(f, "malformed chunked encoding"),
-        }
-    }
-}
-
-impl std::error::Error for BodyError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<io::Error> for BodyError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
-
-impl From<BodyError> for io::Error {
-    fn from(e: BodyError) -> Self {
-        match e {
-            BodyError::Io(e) => e,
-            other => Self::new(io::ErrorKind::InvalidData, other),
-        }
-    }
-}
-
-impl From<BodyError> for Error {
-    fn from(e: BodyError) -> Self {
-        match e {
-            BodyError::Io(e) => Self::Io(e),
-            BodyError::BodyTooLarge => Self::Body(BodyErrorKind::BodyTooLarge),
-            BodyError::UnexpectedEof => Self::Body(BodyErrorKind::UnexpectedEof),
-            BodyError::InvalidChunkSize => Self::Body(BodyErrorKind::InvalidChunkSize),
-            BodyError::MalformedChunkedEncoding => {
-                Self::Body(BodyErrorKind::MalformedChunkedEncoding)
-            }
-        }
+/// Map an I/O error to [`Error`], translating unexpected-EOF into the
+/// body-specific variant so callers get a clear "body incomplete" error
+/// instead of a generic I/O one.
+#[inline]
+fn map_io_err(e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        Error::from(BodyErrorKind::UnexpectedEof)
+    } else {
+        e.into()
     }
 }
 
@@ -154,21 +96,18 @@ impl<'buf> RequestBody<'buf> {
     /// Content-Length exceeds the buffer. Returns chunked decoding errors
     /// for malformed input.
     pub fn parse(data: &'buf mut [u8], kind: BodyKind) -> Result<Self, Error> {
-        Self::parse_impl(data, kind).map_err(Error::from)
-    }
-
-    fn parse_impl(data: &'buf mut [u8], kind: BodyKind) -> Result<Self, BodyError> {
         match kind {
             BodyKind::None => Ok(Self::EMPTY),
             BodyKind::ContentLength(len) => {
-                let len = usize::try_from(len).map_err(|_| BodyError::BodyTooLarge)?;
+                let len =
+                    usize::try_from(len).map_err(|_| Error::from(BodyErrorKind::BodyTooLarge))?;
                 if len > data.len() {
-                    return Err(BodyError::BodyTooLarge);
+                    return Err(Error::from(BodyErrorKind::BodyTooLarge));
                 }
                 Ok(Self { data: &data[..len] })
             }
             BodyKind::Chunked => {
-                let decoded = decode_chunked_impl(data)?;
+                let decoded = decode_chunked(data)?;
                 Ok(Self {
                     data: &data[..decoded],
                 })
@@ -218,22 +157,12 @@ pub const UNLIMITED_BODY_SIZE: u64 = u64::MAX;
 // Streaming body to impl Write
 // ---------------------------------------------------------------------------
 
-/// Map an I/O error to [`BodyError`], translating EOF appropriately.
-#[inline]
-fn map_io_err(e: io::Error) -> BodyError {
-    if e.kind() == io::ErrorKind::UnexpectedEof {
-        BodyError::UnexpectedEof
-    } else {
-        BodyError::Io(e)
-    }
-}
-
 /// Read a single byte via `fill_buf`/`consume` (no per-byte syscall).
 #[inline]
-fn read_byte(reader: &mut impl BufRead) -> Result<u8, BodyError> {
+fn read_byte(reader: &mut impl BufRead) -> Result<u8, Error> {
     let buf = reader.fill_buf().map_err(map_io_err)?;
     if buf.is_empty() {
-        return Err(BodyError::UnexpectedEof);
+        return Err(Error::from(BodyErrorKind::UnexpectedEof));
     }
     let b = buf[0];
     reader.consume(1);
@@ -242,7 +171,7 @@ fn read_byte(reader: &mut impl BufRead) -> Result<u8, BodyError> {
 
 /// Read a chunk size line (`<hex>[;ext]\r\n`) from a buffered reader.
 /// Uses `fill_buf`/`consume` to batch reads from the underlying source.
-fn read_chunk_size_line(reader: &mut impl BufRead) -> Result<u64, BodyError> {
+fn read_chunk_size_line(reader: &mut impl BufRead) -> Result<u64, Error> {
     // 512 bytes accommodates arbitrary chunk extensions (RFC 7230 §4.1.1).
     let mut line = [0u8; 512];
     let mut len = 0;
@@ -250,14 +179,14 @@ fn read_chunk_size_line(reader: &mut impl BufRead) -> Result<u64, BodyError> {
     loop {
         let buf = reader.fill_buf().map_err(map_io_err)?;
         if buf.is_empty() {
-            return Err(BodyError::UnexpectedEof);
+            return Err(Error::from(BodyErrorKind::UnexpectedEof));
         }
 
         // Scan the fill buffer for \n (end of chunk-size line).
         if let Some(pos) = buf.iter().position(|&b| b == HttpChar::LineFeed) {
             let take = pos + 1;
             if len + take > line.len() {
-                return Err(BodyError::InvalidChunkSize);
+                return Err(Error::from(BodyErrorKind::InvalidChunkSize));
             }
             line[len..len + take].copy_from_slice(&buf[..take]);
             len += take;
@@ -266,13 +195,13 @@ fn read_chunk_size_line(reader: &mut impl BufRead) -> Result<u64, BodyError> {
             if len >= 2 && line[len - 2] == HttpChar::CarriageReturn {
                 return parse_chunk_size(&line[..len - 2]);
             }
-            return Err(BodyError::MalformedChunkedEncoding);
+            return Err(Error::from(BodyErrorKind::MalformedChunkedEncoding));
         }
 
         // No \n yet — consume everything and continue.
         let avail = buf.len();
         if len + avail > line.len() {
-            return Err(BodyError::InvalidChunkSize);
+            return Err(Error::from(BodyErrorKind::InvalidChunkSize));
         }
         line[len..len + avail].copy_from_slice(buf);
         len += avail;
@@ -286,7 +215,7 @@ fn read_chunk_size_line(reader: &mut impl BufRead) -> Result<u64, BodyError> {
 /// Uses a proper state machine so that `\r` and `\n` arriving in
 /// separate reads are handled correctly.
 #[allow(clippy::match_same_arms)] // Each state transition is intentionally explicit.
-fn skip_trailers(reader: &mut impl BufRead) -> Result<(), BodyError> {
+fn skip_trailers(reader: &mut impl BufRead) -> Result<(), Error> {
     /// Parser state for consuming trailer headers byte-by-byte.
     enum State {
         /// At the start of a line — if we see `\r\n` here, trailers are done.
@@ -323,16 +252,16 @@ fn stream_content_length(
     writer: &mut impl Write,
     content_length: u64,
     max_body_size: u64,
-) -> Result<u64, BodyError> {
+) -> Result<u64, Error> {
     if content_length > max_body_size {
-        return Err(BodyError::BodyTooLarge);
+        return Err(Error::from(BodyErrorKind::BodyTooLarge));
     }
     if content_length == 0 {
         return Ok(0);
     }
-    let copied = io::copy(&mut source.take(content_length), writer)?;
+    let copied = io::copy(&mut source.take(content_length), writer).map_err(map_io_err)?;
     if copied < content_length {
-        return Err(BodyError::UnexpectedEof);
+        return Err(Error::from(BodyErrorKind::UnexpectedEof));
     }
     Ok(content_length)
 }
@@ -342,7 +271,7 @@ fn stream_chunked(
     source: &mut impl BufRead,
     writer: &mut impl Write,
     max_body_size: u64,
-) -> Result<u64, BodyError> {
+) -> Result<u64, Error> {
     let mut total = 0u64;
 
     loop {
@@ -353,16 +282,16 @@ fn stream_chunked(
         }
 
         if total + chunk_size > max_body_size {
-            return Err(BodyError::BodyTooLarge);
+            return Err(Error::from(BodyErrorKind::BodyTooLarge));
         }
 
         // `Take` borrows `&mut source` and reads through the underlying
         // `BufRead`, preserving buffer state.  The `Take` wrapper is dropped
         // at the end of each iteration but the `BufRead`'s internal buffer
         // is not lost — only the byte-limit bookkeeping is discarded.
-        let copied = io::copy(&mut source.take(chunk_size), writer)?;
+        let copied = io::copy(&mut source.take(chunk_size), writer).map_err(map_io_err)?;
         if copied < chunk_size {
-            return Err(BodyError::UnexpectedEof);
+            return Err(Error::from(BodyErrorKind::UnexpectedEof));
         }
         total += copied;
 
@@ -370,7 +299,7 @@ fn stream_chunked(
         let cr = read_byte(source)?;
         let lf = read_byte(source)?;
         if cr != HttpChar::CarriageReturn || lf != HttpChar::LineFeed {
-            return Err(BodyError::MalformedChunkedEncoding);
+            return Err(Error::from(BodyErrorKind::MalformedChunkedEncoding));
         }
     }
 
@@ -404,16 +333,6 @@ pub fn stream_body(
     kind: BodyKind,
     max_body_size: u64,
 ) -> Result<u64, Error> {
-    stream_body_impl(reader, writer, prefetch, kind, max_body_size).map_err(Error::from)
-}
-
-fn stream_body_impl(
-    reader: &mut impl BufRead,
-    writer: &mut impl Write,
-    prefetch: &[u8],
-    kind: BodyKind,
-    max_body_size: u64,
-) -> Result<u64, BodyError> {
     match kind {
         BodyKind::None => Ok(0),
         BodyKind::ContentLength(len) => {
@@ -433,7 +352,7 @@ fn stream_body_impl(
 
 /// Parse a hex chunk size. Stops at `;` (chunk extension) or end of slice.
 #[inline]
-fn parse_chunk_size(bytes: &[u8]) -> Result<u64, BodyError> {
+fn parse_chunk_size(bytes: &[u8]) -> Result<u64, Error> {
     let mut n: u64 = 0;
     let mut digits = 0u32;
 
@@ -445,17 +364,17 @@ fn parse_chunk_size(bytes: &[u8]) -> Result<u64, BodyError> {
             b'0'..=b'9' => b - b'0',
             b'a'..=b'f' => b - b'a' + 10,
             b'A'..=b'F' => b - b'A' + 10,
-            _ => return Err(BodyError::InvalidChunkSize),
+            _ => return Err(Error::from(BodyErrorKind::InvalidChunkSize)),
         };
         digits += 1;
         n = n
             .checked_mul(16)
             .and_then(|v| v.checked_add(u64::from(digit)))
-            .ok_or(BodyError::InvalidChunkSize)?;
+            .ok_or_else(|| Error::from(BodyErrorKind::InvalidChunkSize))?;
     }
 
     if digits == 0 {
-        return Err(BodyError::InvalidChunkSize);
+        return Err(Error::from(BodyErrorKind::InvalidChunkSize));
     }
     Ok(n)
 }
@@ -473,10 +392,6 @@ fn parse_chunk_size(bytes: &[u8]) -> Result<u64, BodyError> {
 /// Returns <code>[Error::Body]([BodyErrorKind::MalformedChunkedEncoding])</code>
 /// if the framing is invalid.
 pub fn decode_chunked(data: &mut [u8]) -> Result<usize, Error> {
-    decode_chunked_impl(data).map_err(Error::from)
-}
-
-fn decode_chunked_impl(data: &mut [u8]) -> Result<usize, BodyError> {
     let len = data.len();
     let mut read_pos = 0;
     let mut write_pos = 0;
@@ -484,10 +399,10 @@ fn decode_chunked_impl(data: &mut [u8]) -> Result<usize, BodyError> {
     loop {
         let crlf = data[read_pos..]
             .find_crlf(0)
-            .ok_or(BodyError::MalformedChunkedEncoding)?;
+            .ok_or_else(|| Error::from(BodyErrorKind::MalformedChunkedEncoding))?;
 
         let size = usize::try_from(parse_chunk_size(&data[read_pos..read_pos + crlf])?)
-            .map_err(|_| BodyError::InvalidChunkSize)?;
+            .map_err(|_| Error::from(BodyErrorKind::InvalidChunkSize))?;
         read_pos += crlf + 2;
 
         if size == 0 {
@@ -495,7 +410,7 @@ fn decode_chunked_impl(data: &mut [u8]) -> Result<usize, BodyError> {
         }
 
         if read_pos + size + 2 > len {
-            return Err(BodyError::MalformedChunkedEncoding);
+            return Err(Error::from(BodyErrorKind::MalformedChunkedEncoding));
         }
 
         data.copy_within(read_pos..read_pos + size, write_pos);
@@ -503,7 +418,7 @@ fn decode_chunked_impl(data: &mut [u8]) -> Result<usize, BodyError> {
         read_pos += size;
 
         if data[read_pos..].find_crlf(0) != Some(0) {
-            return Err(BodyError::MalformedChunkedEncoding);
+            return Err(Error::from(BodyErrorKind::MalformedChunkedEncoding));
         }
         read_pos += 2;
     }
