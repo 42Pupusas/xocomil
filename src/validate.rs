@@ -158,48 +158,9 @@ macro_rules! impl_bitmask_validate {
     clippy::cast_ptr_alignment
 )]
 mod sse2 {
-    use std::arch::x86_64::{
-        __m128i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8,
-        _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
-    };
+    crate::simd::define_simd_primitives!();
 
     use crate::ascii::HttpChar;
-
-    macro_rules! simd_splat {
-        ($val:expr) => {
-            _mm_set1_epi8($val as i8)
-        };
-    }
-    macro_rules! simd_load {
-        ($ptr:expr) => {
-            _mm_loadu_si128(($ptr).cast::<__m128i>())
-        };
-    }
-    macro_rules! simd_cmpeq {
-        ($a:expr, $b:expr) => {
-            _mm_cmpeq_epi8($a, $b)
-        };
-    }
-    macro_rules! simd_or {
-        ($a:expr, $b:expr) => {
-            _mm_or_si128($a, $b)
-        };
-    }
-    macro_rules! simd_bitmask {
-        ($v:expr) => {
-            _mm_movemask_epi8($v) as u32
-        };
-    }
-    macro_rules! simd_max_epu8 {
-        ($a:expr, $b:expr) => {
-            _mm_max_epu8($a, $b)
-        };
-    }
-    macro_rules! simd_andnot {
-        ($negate:expr, $other:expr) => {
-            _mm_andnot_si128($negate, $other)
-        };
-    }
 
     impl_bitmask_validate!();
 }
@@ -282,47 +243,9 @@ mod neon {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(clippy::cast_sign_loss)]
 mod wasm_simd {
-    use std::arch::wasm32::{
-        u8x16_bitmask, u8x16_eq, u8x16_max, u8x16_splat, v128_andnot, v128_load, v128_or,
-    };
+    crate::simd::define_simd_primitives!();
 
     use crate::ascii::HttpChar;
-
-    macro_rules! simd_splat {
-        ($val:expr) => {
-            u8x16_splat($val)
-        };
-    }
-    macro_rules! simd_load {
-        ($ptr:expr) => {
-            v128_load(($ptr).cast())
-        };
-    }
-    macro_rules! simd_cmpeq {
-        ($a:expr, $b:expr) => {
-            u8x16_eq($a, $b)
-        };
-    }
-    macro_rules! simd_or {
-        ($a:expr, $b:expr) => {
-            v128_or($a, $b)
-        };
-    }
-    macro_rules! simd_bitmask {
-        ($v:expr) => {
-            u8x16_bitmask($v) as u32
-        };
-    }
-    macro_rules! simd_max_epu8 {
-        ($a:expr, $b:expr) => {
-            u8x16_max($a, $b)
-        };
-    }
-    macro_rules! simd_andnot {
-        ($negate:expr, $other:expr) => {
-            v128_andnot($other, $negate)
-        };
-    }
 
     impl_bitmask_validate!();
 }

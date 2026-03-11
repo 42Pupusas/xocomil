@@ -1,3 +1,5 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 //! # xocomil
 //!
 //! A lightweight, zero-allocation HTTP/1.1 request parser and response writer.
@@ -66,6 +68,7 @@ pub mod headers;
 pub mod request;
 pub mod response;
 pub(crate) mod scan;
+pub(crate) mod simd;
 pub(crate) mod validate;
 
 pub use error::{BodyErrorKind, Error, ParseErrorKind, ReadError, ResponseErrorKind};

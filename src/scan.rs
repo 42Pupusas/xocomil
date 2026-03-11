@@ -199,36 +199,18 @@ macro_rules! impl_bitmask_scan_header_line {
     clippy::cast_sign_loss,
     clippy::cast_ptr_alignment
 )]
-mod scan_sse2 {
-    use std::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-    };
+mod sse2 {
+    crate::simd::define_simd_primitives!();
 
     use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
     use crate::ascii::HttpChar;
     use crate::validate::TCHAR;
 
-    macro_rules! simd_splat {
-        ($val:expr) => {
-            _mm_set1_epi8($val as i8)
-        };
-    }
-    macro_rules! simd_load {
-        ($ptr:expr) => {
-            _mm_loadu_si128(($ptr).cast::<__m128i>())
-        };
-    }
-    macro_rules! simd_mask {
-        ($chunk:expr, $vec:expr) => {
-            _mm_movemask_epi8(_mm_cmpeq_epi8($chunk, $vec)) as u32
-        };
-    }
-
     impl_bitmask_scan_header_line!();
 }
 
 #[cfg(target_arch = "aarch64")]
-mod scan_neon {
+mod neon {
     use std::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
 
     use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
@@ -361,30 +343,45 @@ mod scan_neon {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(clippy::cast_sign_loss)]
-mod scan_wasm {
-    use std::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128_load};
+mod wasm_simd {
+    crate::simd::define_simd_primitives!();
 
     use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
     use crate::ascii::HttpChar;
     use crate::validate::TCHAR;
 
-    macro_rules! simd_splat {
-        ($val:expr) => {
-            u8x16_splat($val)
-        };
-    }
-    macro_rules! simd_load {
-        ($ptr:expr) => {
-            v128_load(($ptr).cast())
-        };
-    }
-    macro_rules! simd_mask {
-        ($chunk:expr, $vec:expr) => {
-            u8x16_bitmask(u8x16_eq($chunk, $vec)) as u32
-        };
-    }
-
     impl_bitmask_scan_header_line!();
+}
+
+/// Fused single-pass header line scanner. Finds both the colon (`:`) and
+/// the `\r\n` terminator while validating:
+///   - Header name bytes (before colon) are valid TCHAR
+///   - Header value bytes (after colon) contain no NUL, bare CR, or bare LF
+///   - The colon is not at position 0 (empty header name)
+///
+/// Dispatches to SSE2, NEON, wasm SIMD, or pure scalar depending on target.
+#[inline]
+pub fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, ParseErrorKind> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        sse2::scan_header_line(buf)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        neon::scan_header_line(buf)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        wasm_simd::scan_header_line(buf)
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        scan_header_line_scalar(buf, 0, None)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -523,36 +520,5 @@ mod tests {
         let span = scan_header_line(b"X: first\r\n second\r\n").unwrap();
         assert_eq!(span.colon, 1);
         assert_eq!(span.line_end, 8);
-    }
-}
-
-/// Fused single-pass header line scanner. Finds both the colon (`:`) and
-/// the `\r\n` terminator while validating:
-///   - Header name bytes (before colon) are valid TCHAR
-///   - Header value bytes (after colon) contain no NUL, bare CR, or bare LF
-///   - The colon is not at position 0 (empty header name)
-///
-/// Dispatches to SSE2, NEON, wasm SIMD, or pure scalar depending on target.
-#[inline]
-pub fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, ParseErrorKind> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        scan_sse2::scan_header_line(buf)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        scan_neon::scan_header_line(buf)
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        scan_wasm::scan_header_line(buf)
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    {
-        scan_header_line_scalar(buf, 0, None)
     }
 }

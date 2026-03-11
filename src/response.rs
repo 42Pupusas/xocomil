@@ -297,14 +297,14 @@ mod tests {
     use crate::headers::ResponseHeader;
 
     /// Helper: write response with body to a Vec and return as String.
-    fn render(response: Response, body: &[u8]) -> String {
+    fn render(response: &Response, body: &[u8]) -> String {
         let mut out = Vec::new();
         response.write(&mut out, body).unwrap();
         String::from_utf8(out).unwrap()
     }
 
     /// Helper: write response with no body.
-    fn render_empty(response: Response) -> String {
+    fn render_empty(response: &Response) -> String {
         render(response, b"")
     }
 
@@ -316,7 +316,7 @@ mod tests {
     fn basic_200_response() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Content-Type", b"text/plain").unwrap();
-        let rendered = render(resp, b"hello");
+        let rendered = render(&resp, b"hello");
         assert!(rendered.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(rendered.contains("Content-Type: text/plain\r\n"));
         assert!(rendered.contains("\r\n\r\nhello"));
@@ -324,14 +324,14 @@ mod tests {
 
     #[test]
     fn basic_404_response() {
-        let resp = render(Response::new(StatusCode::NotFound), b"not found");
+        let resp = render(&Response::new(StatusCode::NotFound), b"not found");
         assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"));
         assert!(resp.ends_with("not found"));
     }
 
     #[test]
     fn response_with_no_body() {
-        let resp = render_empty(Response::new(StatusCode::Ok));
+        let resp = render_empty(&Response::new(StatusCode::Ok));
         assert!(resp.ends_with("\r\n\r\n"));
     }
 
@@ -351,7 +351,7 @@ mod tests {
         resp.header("Content-Type", b"text/html").unwrap();
         resp.header("Cache-Control", b"no-cache").unwrap();
         resp.header("X-Custom", b"value").unwrap();
-        let rendered = render(resp, b"");
+        let rendered = render(&resp, b"");
         assert!(rendered.contains("Content-Type: text/html\r\n"));
         assert!(rendered.contains("Cache-Control: no-cache\r\n"));
         assert!(rendered.contains("X-Custom: value\r\n"));
@@ -365,7 +365,7 @@ mod tests {
         resp.header(ResponseHeader::CacheControl, b"no-store")
             .unwrap();
         resp.header(ResponseHeader::Connection, b"close").unwrap();
-        let rendered = render(resp, b"");
+        let rendered = render(&resp, b"");
         assert!(rendered.contains("Content-Type: text/html\r\n"));
         assert!(rendered.contains("Cache-Control: no-store\r\n"));
         assert!(rendered.contains("Connection: close\r\n"));
@@ -408,7 +408,7 @@ mod tests {
             (StatusCode::ServiceUnavailable, "503 Service Unavailable"),
             (StatusCode::GatewayTimeout, "504 Gateway Timeout"),
         ] {
-            let resp = render_empty(Response::new(status));
+            let resp = render_empty(&Response::new(status));
             assert!(
                 resp.starts_with(&format!("HTTP/1.1 {expected}\r\n")),
                 "expected {expected}, got: {resp}"
@@ -599,7 +599,7 @@ mod tests {
         ));
         // Builder is still usable
         resp.header("Good-Name", b"value").unwrap();
-        let rendered = render(resp, b"");
+        let rendered = render(&resp, b"");
         assert!(rendered.contains("Good-Name: value\r\n"));
     }
 
@@ -609,13 +609,13 @@ mod tests {
 
     #[test]
     fn auto_content_length_added() {
-        let resp = render(Response::new(StatusCode::Ok), b"hello");
+        let resp = render(&Response::new(StatusCode::Ok), b"hello");
         assert!(resp.contains("Content-Length: 5\r\n"));
     }
 
     #[test]
     fn auto_content_length_zero() {
-        let resp = render_empty(Response::new(StatusCode::Ok));
+        let resp = render_empty(&Response::new(StatusCode::Ok));
         assert!(resp.contains("Content-Length: 0\r\n"));
     }
 
@@ -623,7 +623,7 @@ mod tests {
     fn manual_content_length_not_duplicated() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Content-Length", b"5").unwrap();
-        let rendered = render(resp, b"hello");
+        let rendered = render(&resp, b"hello");
         assert_eq!(rendered.matches("Content-Length").count(), 1);
     }
 

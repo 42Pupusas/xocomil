@@ -159,27 +159,9 @@ macro_rules! impl_bitmask_byte_search {
     clippy::cast_ptr_alignment
 )]
 mod sse2 {
-    use std::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-    };
+    crate::simd::define_simd_primitives!();
 
     use crate::ascii::HttpChar;
-
-    macro_rules! simd_splat {
-        ($val:expr) => {
-            _mm_set1_epi8($val as i8)
-        };
-    }
-    macro_rules! simd_load {
-        ($ptr:expr) => {
-            _mm_loadu_si128(($ptr).cast::<__m128i>())
-        };
-    }
-    macro_rules! simd_mask {
-        ($chunk:expr, $vec:expr) => {
-            _mm_movemask_epi8(_mm_cmpeq_epi8($chunk, $vec)) as u32
-        };
-    }
 
     impl_bitmask_byte_search!();
 }
@@ -312,25 +294,9 @@ mod neon {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(clippy::cast_sign_loss)]
 mod wasm_simd {
-    use std::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128_load};
+    crate::simd::define_simd_primitives!();
 
     use crate::ascii::HttpChar;
-
-    macro_rules! simd_splat {
-        ($val:expr) => {
-            u8x16_splat($val)
-        };
-    }
-    macro_rules! simd_load {
-        ($ptr:expr) => {
-            v128_load(($ptr).cast())
-        };
-    }
-    macro_rules! simd_mask {
-        ($chunk:expr, $vec:expr) => {
-            u8x16_bitmask(u8x16_eq($chunk, $vec)) as u32
-        };
-    }
 
     impl_bitmask_byte_search!();
 }
@@ -455,6 +421,31 @@ macro_rules! dispatch_find_header_end {
             scalar::find_header_end($buf, $start, $end)
         }
     }};
+}
+
+impl ByteSearch for [u8] {
+    #[inline]
+    fn find_byte(&self, needle: u8) -> Option<usize> {
+        dispatch_find_byte!(self, needle)
+    }
+
+    #[inline]
+    fn find_crlf(&self, start: usize) -> Option<usize> {
+        let len = self.len();
+        if len < 2 {
+            return None;
+        }
+        dispatch_find_crlf!(self, start, len - 1)
+    }
+
+    #[inline]
+    fn find_header_end(&self, start: usize) -> Option<usize> {
+        let len = self.len();
+        if len < 4 {
+            return None;
+        }
+        dispatch_find_header_end!(self, start, len - 3)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -638,30 +629,5 @@ mod tests {
     fn find_header_end_no_match() {
         let buf = b"GET / HTTP/1.1\r\nHost: h\r\n";
         assert_eq!(buf.find_header_end(0), None);
-    }
-}
-
-impl ByteSearch for [u8] {
-    #[inline]
-    fn find_byte(&self, needle: u8) -> Option<usize> {
-        dispatch_find_byte!(self, needle)
-    }
-
-    #[inline]
-    fn find_crlf(&self, start: usize) -> Option<usize> {
-        let len = self.len();
-        if len < 2 {
-            return None;
-        }
-        dispatch_find_crlf!(self, start, len - 1)
-    }
-
-    #[inline]
-    fn find_header_end(&self, start: usize) -> Option<usize> {
-        let len = self.len();
-        if len < 4 {
-            return None;
-        }
-        dispatch_find_header_end!(self, start, len - 3)
     }
 }
