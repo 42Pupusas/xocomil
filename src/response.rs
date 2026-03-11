@@ -106,7 +106,10 @@ pub struct Response<'resp, const MAX_HDRS: usize = DEFAULT_MAX_RESPONSE_HEADERS>
     status: StatusCode,
     headers: [Header<'resp>; MAX_HDRS],
     header_count: usize,
-    /// Index of the Content-Length header in `headers`, or `usize::MAX` if absent.
+    /// Index of the Content-Length header in `headers`, or `usize::MAX` if
+    /// absent. Uses a `usize::MAX` sentinel instead of `Option<usize>`
+    /// because `new()` is `const fn` and `Option` methods like `is_some()`
+    /// are not yet const-stable in our MSRV.
     content_length_idx: usize,
 }
 

@@ -38,6 +38,7 @@ use std::io::{self, BufRead, Read, Write};
 
 use crate::ascii::HttpChar;
 use crate::bytes::ByteSearch;
+use crate::error::{BodyErrorKind, Error};
 
 // ---------------------------------------------------------------------------
 // BodyKind
@@ -60,7 +61,7 @@ pub enum BodyKind {
 
 /// Errors that can occur during body reading or chunked decoding.
 #[derive(Debug)]
-pub enum BodyError {
+pub(crate) enum BodyError {
     /// An I/O error from the underlying reader or writer.
     Io(io::Error),
     /// The body exceeds the provided buffer size.
@@ -109,6 +110,20 @@ impl From<BodyError> for io::Error {
     }
 }
 
+impl From<BodyError> for Error {
+    fn from(e: BodyError) -> Self {
+        match e {
+            BodyError::Io(e) => Self::Io(e),
+            BodyError::BodyTooLarge => Self::Body(BodyErrorKind::BodyTooLarge),
+            BodyError::UnexpectedEof => Self::Body(BodyErrorKind::UnexpectedEof),
+            BodyError::InvalidChunkSize => Self::Body(BodyErrorKind::InvalidChunkSize),
+            BodyError::MalformedChunkedEncoding => {
+                Self::Body(BodyErrorKind::MalformedChunkedEncoding)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RequestBody (complete-buffer path)
 // ---------------------------------------------------------------------------
@@ -135,9 +150,14 @@ impl<'buf> RequestBody<'buf> {
     ///
     /// # Errors
     ///
-    /// Returns [`BodyError::BodyTooLarge`] if the Content-Length exceeds
-    /// the buffer. Returns chunked decoding errors for malformed input.
-    pub fn parse(data: &'buf mut [u8], kind: BodyKind) -> Result<Self, BodyError> {
+    /// Returns <code>[Error::Body]([BodyErrorKind::BodyTooLarge])</code> if the
+    /// Content-Length exceeds the buffer. Returns chunked decoding errors
+    /// for malformed input.
+    pub fn parse(data: &'buf mut [u8], kind: BodyKind) -> Result<Self, Error> {
+        Self::parse_impl(data, kind).map_err(Error::from)
+    }
+
+    fn parse_impl(data: &'buf mut [u8], kind: BodyKind) -> Result<Self, BodyError> {
         match kind {
             BodyKind::None => Ok(Self::EMPTY),
             BodyKind::ContentLength(len) => {
@@ -148,7 +168,7 @@ impl<'buf> RequestBody<'buf> {
                 Ok(Self { data: &data[..len] })
             }
             BodyKind::Chunked => {
-                let decoded = decode_chunked(data)?;
+                let decoded = decode_chunked_impl(data)?;
                 Ok(Self {
                     data: &data[..decoded],
                 })
@@ -336,6 +356,10 @@ fn stream_chunked(
             return Err(BodyError::BodyTooLarge);
         }
 
+        // `Take` borrows `&mut source` and reads through the underlying
+        // `BufRead`, preserving buffer state.  The `Take` wrapper is dropped
+        // at the end of each iteration but the `BufRead`'s internal buffer
+        // is not lost — only the byte-limit bookkeeping is discarded.
         let copied = io::copy(&mut source.take(chunk_size), writer)?;
         if copied < chunk_size {
             return Err(BodyError::UnexpectedEof);
@@ -368,10 +392,22 @@ fn stream_chunked(
 ///
 /// # Errors
 ///
-/// Returns [`BodyError::BodyTooLarge`] if the body exceeds `max_body_size`.
-/// Returns [`BodyError::UnexpectedEof`] if the connection closes before the
-/// body is complete. Returns chunked decoding errors for malformed input.
+/// Returns <code>[Error::Body]([BodyErrorKind::BodyTooLarge])</code> if the
+/// body exceeds `max_body_size`.
+/// Returns <code>[Error::Body]([BodyErrorKind::UnexpectedEof])</code> if the
+/// connection closes before the body is complete.
+/// Returns chunked decoding errors for malformed input.
 pub fn stream_body(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    prefetch: &[u8],
+    kind: BodyKind,
+    max_body_size: u64,
+) -> Result<u64, Error> {
+    stream_body_impl(reader, writer, prefetch, kind, max_body_size).map_err(Error::from)
+}
+
+fn stream_body_impl(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     prefetch: &[u8],
@@ -432,9 +468,15 @@ fn parse_chunk_size(bytes: &[u8]) -> Result<u64, BodyError> {
 ///
 /// # Errors
 ///
-/// Returns [`BodyError::InvalidChunkSize`] if a chunk size is not valid hex.
-/// Returns [`BodyError::MalformedChunkedEncoding`] if the framing is invalid.
-pub fn decode_chunked(data: &mut [u8]) -> Result<usize, BodyError> {
+/// Returns <code>[Error::Body]([BodyErrorKind::InvalidChunkSize])</code> if a
+/// chunk size is not valid hex.
+/// Returns <code>[Error::Body]([BodyErrorKind::MalformedChunkedEncoding])</code>
+/// if the framing is invalid.
+pub fn decode_chunked(data: &mut [u8]) -> Result<usize, Error> {
+    decode_chunked_impl(data).map_err(Error::from)
+}
+
+fn decode_chunked_impl(data: &mut [u8]) -> Result<usize, BodyError> {
     let len = data.len();
     let mut read_pos = 0;
     let mut write_pos = 0;
@@ -475,7 +517,7 @@ pub fn decode_chunked(data: &mut [u8]) -> Result<usize, BodyError> {
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
+    use crate::error::{BodyErrorKind, Error};
 
     use super::*;
 
@@ -579,7 +621,7 @@ mod tests {
     fn parse_content_length_too_large() {
         let mut data = *b"hi";
         let err = RequestBody::parse(&mut data, BodyKind::ContentLength(100)).unwrap_err();
-        assert!(matches!(err, BodyError::BodyTooLarge));
+        assert!(matches!(err, Error::Body(BodyErrorKind::BodyTooLarge)));
     }
 
     #[test]
@@ -662,7 +704,7 @@ mod tests {
             UNLIMITED_BODY_SIZE,
         )
         .unwrap_err();
-        assert!(matches!(err, BodyError::UnexpectedEof));
+        assert!(matches!(err, Error::Body(BodyErrorKind::UnexpectedEof)));
     }
 
     #[test]
@@ -766,7 +808,7 @@ mod tests {
             UNLIMITED_BODY_SIZE,
         )
         .unwrap_err();
-        assert!(matches!(err, BodyError::UnexpectedEof));
+        assert!(matches!(err, Error::Body(BodyErrorKind::UnexpectedEof)));
     }
 
     #[test]
@@ -780,7 +822,7 @@ mod tests {
             UNLIMITED_BODY_SIZE,
         )
         .unwrap_err();
-        assert!(matches!(err, BodyError::MalformedChunkedEncoding));
+        assert!(matches!(err, Error::Body(BodyErrorKind::MalformedChunkedEncoding)));
     }
 
     // -- Body size limits ---------------------------------------------------
@@ -796,7 +838,7 @@ mod tests {
             4,
         )
         .unwrap_err();
-        assert!(matches!(err, BodyError::BodyTooLarge));
+        assert!(matches!(err, Error::Body(BodyErrorKind::BodyTooLarge)));
     }
 
     #[test]
@@ -810,50 +852,51 @@ mod tests {
             4,
         )
         .unwrap_err();
-        assert!(matches!(err, BodyError::BodyTooLarge));
+        assert!(matches!(err, Error::Body(BodyErrorKind::BodyTooLarge)));
     }
 
-    // -- BodyError ----------------------------------------------------------
+    // -- Error (unified) ----------------------------------------------------
 
     #[test]
     fn error_display() {
         assert_eq!(
-            BodyError::BodyTooLarge.to_string(),
+            BodyErrorKind::BodyTooLarge.to_string(),
             "body exceeds buffer size"
         );
         assert_eq!(
-            BodyError::UnexpectedEof.to_string(),
+            BodyErrorKind::UnexpectedEof.to_string(),
             "connection closed before body complete"
         );
         assert_eq!(
-            BodyError::InvalidChunkSize.to_string(),
+            BodyErrorKind::InvalidChunkSize.to_string(),
             "invalid chunk size"
         );
         assert_eq!(
-            BodyError::MalformedChunkedEncoding.to_string(),
+            BodyErrorKind::MalformedChunkedEncoding.to_string(),
             "malformed chunked encoding"
         );
     }
 
     #[test]
     fn error_converts_to_io_error() {
-        let io_err: io::Error = BodyError::InvalidChunkSize.into();
+        let err = Error::Body(BodyErrorKind::InvalidChunkSize);
+        let io_err: io::Error = err.into();
         assert_eq!(io_err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn error_from_io() {
         let io_err = io::Error::new(io::ErrorKind::BrokenPipe, "pipe");
-        let body_err = BodyError::from(io_err);
-        assert!(matches!(body_err, BodyError::Io(_)));
-        assert!(body_err.source().is_some());
+        let err = Error::from(io_err);
+        assert!(matches!(err, Error::Io(_)));
+        assert!(std::error::Error::source(&err).is_some());
     }
 
     #[test]
     fn error_io_roundtrip() {
         let io_err = io::Error::new(io::ErrorKind::BrokenPipe, "pipe");
-        let body_err = BodyError::from(io_err);
-        let back: io::Error = body_err.into();
+        let err = Error::from(io_err);
+        let back: io::Error = err.into();
         assert_eq!(back.kind(), io::ErrorKind::BrokenPipe);
     }
 }

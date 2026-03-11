@@ -7,6 +7,21 @@
 //! buffer, and response headers are serialized to a stack buffer — no heap
 //! allocations on the hot path.
 //!
+//! ## Unsupported methods
+//!
+//! CONNECT and TRACE are intentionally omitted:
+//!
+//! - **TRACE** enables cross-site tracing (XST) attacks, allowing an
+//!   attacker to steal credentials from `Authorization` or `Cookie`
+//!   headers reflected in the response body. Most production servers
+//!   disable it.
+//! - **CONNECT** requests proxy tunneling, which is out of scope for a
+//!   request parser — it changes the connection semantics entirely
+//!   (the server becomes a TCP relay).
+//!
+//! If you need either method, parse the method bytes directly from the
+//! raw request line.
+//!
 //! ## Parsing requests
 //!
 //! ```
@@ -46,7 +61,10 @@
 pub mod ascii;
 pub mod body;
 pub(crate) mod bytes;
+pub mod error;
 pub mod headers;
 pub mod request;
 pub mod response;
 pub(crate) mod validate;
+
+pub use error::{BodyErrorKind, Error, ParseErrorKind, ReadError};

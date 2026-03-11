@@ -21,6 +21,135 @@ pub trait ByteSearch {
 }
 
 // ---------------------------------------------------------------------------
+// Shared bitmask-based implementation (SSE2 + wasm SIMD)
+// ---------------------------------------------------------------------------
+
+/// Generates `find_byte`, `find_crlf`, and `find_header_end` using a
+/// bitmask SIMD strategy. Each call site defines `simd_splat!`,
+/// `simd_load!`, and `simd_mask!` helper macros that abstract over
+/// the architecture-specific intrinsics before invoking this macro.
+macro_rules! impl_bitmask_byte_search {
+    () => {
+        /// Safety: all SIMD loads stay within `buf[i..i+16]`
+        /// where `i + 16 <= buf.len()`.
+        #[inline]
+        pub(super) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
+            let len = buf.len();
+            unsafe {
+                let nv = simd_splat!(needle);
+                let mut i = 0;
+
+                while i + 16 <= len {
+                    let chunk = simd_load!(buf.as_ptr().add(i));
+                    let mask = simd_mask!(chunk, nv);
+                    if mask != 0 {
+                        return Some(i + mask.trailing_zeros() as usize);
+                    }
+                    i += 16;
+                }
+
+                while i < len {
+                    if *buf.get_unchecked(i) == needle {
+                        return Some(i);
+                    }
+                    i += 1;
+                }
+
+                None
+            }
+        }
+
+        /// Safety: `end = buf.len() - 1`, so `pos + 1` is always in bounds
+        /// when `pos < end`.
+        #[inline]
+        pub(super) fn find_crlf(buf: &[u8], start: usize, end: usize) -> Option<usize> {
+            let len = buf.len();
+            unsafe {
+                let cr = simd_splat!(HttpChar::CarriageReturn.as_u8());
+                let mut i = start;
+
+                while i + 16 <= len {
+                    let chunk = simd_load!(buf.as_ptr().add(i));
+                    let mut mask = simd_mask!(chunk, cr);
+
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        let pos = i + bit;
+                        if pos < end
+                            && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
+                        {
+                            return Some(pos);
+                        }
+                        mask &= mask - 1;
+                    }
+
+                    i += 16;
+                }
+
+                while i < end {
+                    if *buf.get_unchecked(i) == HttpChar::CarriageReturn
+                        && *buf.get_unchecked(i + 1) == HttpChar::LineFeed
+                    {
+                        return Some(i);
+                    }
+                    i += 1;
+                }
+
+                None
+            }
+        }
+
+        /// Safety: `end = buf.len() - 3`, so `pos + 1..pos + 3` is always
+        /// in bounds when `pos < end`.
+        #[inline]
+        pub(super) fn find_header_end(
+            buf: &[u8],
+            start: usize,
+            end: usize,
+        ) -> Option<usize> {
+            let len = buf.len();
+            unsafe {
+                let cr = simd_splat!(HttpChar::CarriageReturn.as_u8());
+                let mut i = start;
+
+                while i + 16 <= len {
+                    let chunk = simd_load!(buf.as_ptr().add(i));
+                    let mut mask = simd_mask!(chunk, cr);
+
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        let pos = i + bit;
+                        if pos < end
+                            && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
+                            && *buf.get_unchecked(pos + 2) == HttpChar::CarriageReturn
+                            && *buf.get_unchecked(pos + 3) == HttpChar::LineFeed
+                        {
+                            return Some(pos + 4);
+                        }
+                        mask &= mask - 1;
+                    }
+
+                    i += 16;
+                }
+
+                while i < end {
+                    if *buf.get_unchecked(i) == HttpChar::CarriageReturn
+                        && *buf.get_unchecked(i + 1) == HttpChar::LineFeed
+                        && *buf.get_unchecked(i + 2) == HttpChar::CarriageReturn
+                        && *buf.get_unchecked(i + 3) == HttpChar::LineFeed
+                    {
+                        return Some(i + 4);
+                    }
+                    i += 1;
+                }
+
+                None
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // Architecture-specific helpers
 // ---------------------------------------------------------------------------
 
@@ -37,116 +166,23 @@ mod sse2 {
 
     use crate::ascii::HttpChar;
 
-    /// Safety: SSE2 is guaranteed on all x86-64 processors.
-    /// All SIMD loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
-    #[inline]
-    pub(super) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
-        let len = buf.len();
-        unsafe {
-            let nv = _mm_set1_epi8(needle as i8);
-            let mut i = 0;
-
-            while i + 16 <= len {
-                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
-                let mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, nv)) as u32;
-                if mask != 0 {
-                    return Some(i + mask.trailing_zeros() as usize);
-                }
-                i += 16;
-            }
-
-            while i < len {
-                if *buf.get_unchecked(i) == needle {
-                    return Some(i);
-                }
-                i += 1;
-            }
-
-            None
-        }
+    macro_rules! simd_splat {
+        ($val:expr) => {
+            _mm_set1_epi8($val as i8)
+        };
+    }
+    macro_rules! simd_load {
+        ($ptr:expr) => {
+            _mm_loadu_si128(($ptr).cast::<__m128i>())
+        };
+    }
+    macro_rules! simd_mask {
+        ($chunk:expr, $vec:expr) => {
+            _mm_movemask_epi8(_mm_cmpeq_epi8($chunk, $vec)) as u32
+        };
     }
 
-    /// Safety: same bounds invariants as `find_byte`. `end = buf.len() - 1`,
-    /// so `pos + 1` is always in bounds when `pos < end`.
-    #[inline]
-    pub(super) fn find_crlf(buf: &[u8], start: usize, end: usize) -> Option<usize> {
-        let len = buf.len();
-        unsafe {
-            let cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
-            let mut i = start;
-
-            while i + 16 <= len {
-                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
-                let mut mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, cr)) as u32;
-
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    let pos = i + bit;
-                    if pos < end && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
-                        return Some(pos);
-                    }
-                    mask &= mask - 1;
-                }
-
-                i += 16;
-            }
-
-            while i < end {
-                if *buf.get_unchecked(i) == HttpChar::CarriageReturn
-                    && *buf.get_unchecked(i + 1) == HttpChar::LineFeed
-                {
-                    return Some(i);
-                }
-                i += 1;
-            }
-
-            None
-        }
-    }
-
-    /// Safety: same bounds invariants. `end = buf.len() - 3`, so
-    /// `pos + 1..pos + 3` is always in bounds when `pos < end`.
-    #[inline]
-    pub(super) fn find_header_end(buf: &[u8], start: usize, end: usize) -> Option<usize> {
-        let len = buf.len();
-        unsafe {
-            let cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
-            let mut i = start;
-
-            while i + 16 <= len {
-                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
-                let mut mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, cr)) as u32;
-
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    let pos = i + bit;
-                    if pos < end
-                        && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
-                        && *buf.get_unchecked(pos + 2) == HttpChar::CarriageReturn
-                        && *buf.get_unchecked(pos + 3) == HttpChar::LineFeed
-                    {
-                        return Some(pos + 4);
-                    }
-                    mask &= mask - 1;
-                }
-
-                i += 16;
-            }
-
-            while i < end {
-                if *buf.get_unchecked(i) == HttpChar::CarriageReturn
-                    && *buf.get_unchecked(i + 1) == HttpChar::LineFeed
-                    && *buf.get_unchecked(i + 2) == HttpChar::CarriageReturn
-                    && *buf.get_unchecked(i + 3) == HttpChar::LineFeed
-                {
-                    return Some(i + 4);
-                }
-                i += 1;
-            }
-
-            None
-        }
-    }
+    impl_bitmask_byte_search!();
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -274,110 +310,23 @@ mod wasm_simd {
 
     use crate::ascii::HttpChar;
 
-    #[inline]
-    pub(super) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
-        let len = buf.len();
-        unsafe {
-            let nv = u8x16_splat(needle);
-            let mut i = 0;
-
-            while i + 16 <= len {
-                let chunk = v128_load(buf.as_ptr().add(i).cast());
-                let mask = u8x16_bitmask(u8x16_eq(chunk, nv)) as u32;
-                if mask != 0 {
-                    return Some(i + mask.trailing_zeros() as usize);
-                }
-                i += 16;
-            }
-
-            while i < len {
-                if *buf.get_unchecked(i) == needle {
-                    return Some(i);
-                }
-                i += 1;
-            }
-
-            None
-        }
+    macro_rules! simd_splat {
+        ($val:expr) => {
+            u8x16_splat($val)
+        };
+    }
+    macro_rules! simd_load {
+        ($ptr:expr) => {
+            v128_load(($ptr).cast())
+        };
+    }
+    macro_rules! simd_mask {
+        ($chunk:expr, $vec:expr) => {
+            u8x16_bitmask(u8x16_eq($chunk, $vec)) as u32
+        };
     }
 
-    #[inline]
-    pub(super) fn find_crlf(buf: &[u8], start: usize, end: usize) -> Option<usize> {
-        let len = buf.len();
-        unsafe {
-            let cr = u8x16_splat(HttpChar::CarriageReturn.as_u8());
-            let mut i = start;
-
-            while i + 16 <= len {
-                let chunk = v128_load(buf.as_ptr().add(i).cast());
-                let mut mask = u8x16_bitmask(u8x16_eq(chunk, cr)) as u32;
-
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    let pos = i + bit;
-                    if pos < end && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
-                        return Some(pos);
-                    }
-                    mask &= mask - 1;
-                }
-
-                i += 16;
-            }
-
-            while i < end {
-                if *buf.get_unchecked(i) == HttpChar::CarriageReturn
-                    && *buf.get_unchecked(i + 1) == HttpChar::LineFeed
-                {
-                    return Some(i);
-                }
-                i += 1;
-            }
-
-            None
-        }
-    }
-
-    #[inline]
-    pub(super) fn find_header_end(buf: &[u8], start: usize, end: usize) -> Option<usize> {
-        let len = buf.len();
-        unsafe {
-            let cr = u8x16_splat(HttpChar::CarriageReturn.as_u8());
-            let mut i = start;
-
-            while i + 16 <= len {
-                let chunk = v128_load(buf.as_ptr().add(i).cast());
-                let mut mask = u8x16_bitmask(u8x16_eq(chunk, cr)) as u32;
-
-                while mask != 0 {
-                    let bit = mask.trailing_zeros() as usize;
-                    let pos = i + bit;
-                    if pos < end
-                        && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
-                        && *buf.get_unchecked(pos + 2) == HttpChar::CarriageReturn
-                        && *buf.get_unchecked(pos + 3) == HttpChar::LineFeed
-                    {
-                        return Some(pos + 4);
-                    }
-                    mask &= mask - 1;
-                }
-
-                i += 16;
-            }
-
-            while i < end {
-                if *buf.get_unchecked(i) == HttpChar::CarriageReturn
-                    && *buf.get_unchecked(i + 1) == HttpChar::LineFeed
-                    && *buf.get_unchecked(i + 2) == HttpChar::CarriageReturn
-                    && *buf.get_unchecked(i + 3) == HttpChar::LineFeed
-                {
-                    return Some(i + 4);
-                }
-                i += 1;
-            }
-
-            None
-        }
-    }
+    impl_bitmask_byte_search!();
 }
 
 #[cfg(not(any(

@@ -61,6 +61,88 @@ pub trait HttpValidate {
 }
 
 // ---------------------------------------------------------------------------
+// Shared bitmask-based implementation (SSE2 + wasm SIMD)
+// ---------------------------------------------------------------------------
+
+/// Generates `is_valid_header_value` and `is_valid_request_target` using a
+/// bitmask SIMD strategy. Each call site defines `simd_splat!`, `simd_load!`,
+/// `simd_cmpeq!`, `simd_or!`, `simd_bitmask!`, `simd_max_epu8!`, and
+/// `simd_andnot!` helper macros that abstract over the architecture-specific
+/// intrinsics before invoking this macro.
+macro_rules! impl_bitmask_validate {
+    () => {
+        /// Safety: all SIMD loads stay within `buf[i..i+16]`
+        /// where `i + 16 <= buf.len()`.
+        #[inline]
+        pub(super) fn is_valid_header_value(buf: &[u8]) -> bool {
+            let len = buf.len();
+            unsafe {
+                let nul = simd_splat!(HttpChar::Null.as_u8());
+                let cr = simd_splat!(HttpChar::CarriageReturn.as_u8());
+                let lf = simd_splat!(HttpChar::LineFeed.as_u8());
+                let mut i = 0;
+
+                while i + 16 <= len {
+                    let chunk = simd_load!(buf.as_ptr().add(i));
+                    let bad = simd_or!(
+                        simd_cmpeq!(chunk, nul),
+                        simd_or!(simd_cmpeq!(chunk, cr), simd_cmpeq!(chunk, lf))
+                    );
+                    if simd_bitmask!(bad) != 0 {
+                        return false;
+                    }
+                    i += 16;
+                }
+
+                while i < len {
+                    let b = *buf.get_unchecked(i);
+                    if b == HttpChar::Null
+                        || b == HttpChar::CarriageReturn
+                        || b == HttpChar::LineFeed
+                    {
+                        return false;
+                    }
+                    i += 1;
+                }
+
+                true
+            }
+        }
+
+        #[inline]
+        pub(super) fn is_valid_request_target(buf: &[u8]) -> bool {
+            let len = buf.len();
+            unsafe {
+                let min_valid = simd_splat!(HttpChar::Space.as_u8());
+                let del = simd_splat!(HttpChar::Delete.as_u8());
+                let mut i = 0;
+
+                while i + 16 <= len {
+                    let chunk = simd_load!(buf.as_ptr().add(i));
+                    let not_ctrl = simd_cmpeq!(simd_max_epu8!(chunk, min_valid), chunk);
+                    let is_del = simd_cmpeq!(chunk, del);
+                    let good = simd_andnot!(is_del, not_ctrl);
+                    if simd_bitmask!(good) != 0xFFFF {
+                        return false;
+                    }
+                    i += 16;
+                }
+
+                while i < len {
+                    let b = *buf.get_unchecked(i);
+                    if b <= 0x1F || b == HttpChar::Delete {
+                        return false;
+                    }
+                    i += 1;
+                }
+
+                true
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // Architecture-specific helpers
 // ---------------------------------------------------------------------------
 
@@ -73,76 +155,48 @@ pub trait HttpValidate {
 mod sse2 {
     use std::arch::x86_64::{
         __m128i, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_max_epu8,
-        _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setzero_si128,
+        _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     };
 
     use crate::ascii::HttpChar;
 
-    /// Safety: SSE2 is guaranteed on all x86-64 processors.
-    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
-    #[inline]
-    pub(super) fn is_valid_header_value(buf: &[u8]) -> bool {
-        let len = buf.len();
-        unsafe {
-            let nul = _mm_setzero_si128();
-            let cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
-            let lf = _mm_set1_epi8(HttpChar::LineFeed.as_i8());
-            let mut i = 0;
-
-            while i + 16 <= len {
-                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
-                let bad = _mm_or_si128(
-                    _mm_cmpeq_epi8(chunk, nul),
-                    _mm_or_si128(_mm_cmpeq_epi8(chunk, cr), _mm_cmpeq_epi8(chunk, lf)),
-                );
-                if _mm_movemask_epi8(bad) != 0 {
-                    return false;
-                }
-                i += 16;
-            }
-
-            while i < len {
-                let b = *buf.get_unchecked(i);
-                if b == HttpChar::Null || b == HttpChar::CarriageReturn || b == HttpChar::LineFeed {
-                    return false;
-                }
-                i += 1;
-            }
-
-            true
-        }
+    macro_rules! simd_splat {
+        ($val:expr) => {
+            _mm_set1_epi8($val as i8)
+        };
+    }
+    macro_rules! simd_load {
+        ($ptr:expr) => {
+            _mm_loadu_si128(($ptr).cast::<__m128i>())
+        };
+    }
+    macro_rules! simd_cmpeq {
+        ($a:expr, $b:expr) => {
+            _mm_cmpeq_epi8($a, $b)
+        };
+    }
+    macro_rules! simd_or {
+        ($a:expr, $b:expr) => {
+            _mm_or_si128($a, $b)
+        };
+    }
+    macro_rules! simd_bitmask {
+        ($v:expr) => {
+            _mm_movemask_epi8($v) as u32
+        };
+    }
+    macro_rules! simd_max_epu8 {
+        ($a:expr, $b:expr) => {
+            _mm_max_epu8($a, $b)
+        };
+    }
+    macro_rules! simd_andnot {
+        ($negate:expr, $other:expr) => {
+            _mm_andnot_si128($negate, $other)
+        };
     }
 
-    #[inline]
-    pub(super) fn is_valid_request_target(buf: &[u8]) -> bool {
-        let len = buf.len();
-        unsafe {
-            let min_valid = _mm_set1_epi8(HttpChar::Space.as_i8());
-            let del = _mm_set1_epi8(HttpChar::Delete.as_i8());
-            let mut i = 0;
-
-            while i + 16 <= len {
-                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
-                let not_ctrl = _mm_cmpeq_epi8(_mm_max_epu8(chunk, min_valid), chunk);
-                let is_del = _mm_cmpeq_epi8(chunk, del);
-                let good = _mm_andnot_si128(is_del, not_ctrl);
-                if _mm_movemask_epi8(good) != 0xFFFF {
-                    return false;
-                }
-                i += 16;
-            }
-
-            while i < len {
-                let b = *buf.get_unchecked(i);
-                if b <= 0x1F || b == HttpChar::Delete {
-                    return false;
-                }
-                i += 1;
-            }
-
-            true
-        }
-    }
+    impl_bitmask_validate!();
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -229,69 +283,43 @@ mod wasm_simd {
 
     use crate::ascii::HttpChar;
 
-    #[inline]
-    pub(super) fn is_valid_header_value(buf: &[u8]) -> bool {
-        let len = buf.len();
-        unsafe {
-            let nul = u8x16_splat(HttpChar::Null.as_u8());
-            let cr = u8x16_splat(HttpChar::CarriageReturn.as_u8());
-            let lf = u8x16_splat(HttpChar::LineFeed.as_u8());
-            let mut i = 0;
-
-            while i + 16 <= len {
-                let chunk = v128_load(buf.as_ptr().add(i).cast());
-                let bad = v128_or(
-                    u8x16_eq(chunk, nul),
-                    v128_or(u8x16_eq(chunk, cr), u8x16_eq(chunk, lf)),
-                );
-                if u8x16_bitmask(bad) != 0 {
-                    return false;
-                }
-                i += 16;
-            }
-
-            while i < len {
-                let b = *buf.get_unchecked(i);
-                if b == HttpChar::Null || b == HttpChar::CarriageReturn || b == HttpChar::LineFeed {
-                    return false;
-                }
-                i += 1;
-            }
-
-            true
-        }
+    macro_rules! simd_splat {
+        ($val:expr) => {
+            u8x16_splat($val)
+        };
+    }
+    macro_rules! simd_load {
+        ($ptr:expr) => {
+            v128_load(($ptr).cast())
+        };
+    }
+    macro_rules! simd_cmpeq {
+        ($a:expr, $b:expr) => {
+            u8x16_eq($a, $b)
+        };
+    }
+    macro_rules! simd_or {
+        ($a:expr, $b:expr) => {
+            v128_or($a, $b)
+        };
+    }
+    macro_rules! simd_bitmask {
+        ($v:expr) => {
+            u8x16_bitmask($v) as u32
+        };
+    }
+    macro_rules! simd_max_epu8 {
+        ($a:expr, $b:expr) => {
+            u8x16_max($a, $b)
+        };
+    }
+    macro_rules! simd_andnot {
+        ($negate:expr, $other:expr) => {
+            v128_andnot($other, $negate)
+        };
     }
 
-    #[inline]
-    pub(super) fn is_valid_request_target(buf: &[u8]) -> bool {
-        let len = buf.len();
-        unsafe {
-            let min_valid = u8x16_splat(HttpChar::Space.as_u8());
-            let del = u8x16_splat(HttpChar::Delete.as_u8());
-            let mut i = 0;
-
-            while i + 16 <= len {
-                let chunk = v128_load(buf.as_ptr().add(i).cast());
-                let not_ctrl = u8x16_eq(u8x16_max(chunk, min_valid), chunk);
-                let is_del = u8x16_eq(chunk, del);
-                let good = v128_andnot(not_ctrl, is_del);
-                if u8x16_bitmask(good) != 0xFFFF {
-                    return false;
-                }
-                i += 16;
-            }
-
-            while i < len {
-                let b = *buf.get_unchecked(i);
-                if b <= 0x1F || b == HttpChar::Delete {
-                    return false;
-                }
-                i += 1;
-            }
-
-            true
-        }
-    }
+    impl_bitmask_validate!();
 }
 
 #[cfg(not(any(

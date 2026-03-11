@@ -3,6 +3,7 @@ use std::io::{self, Read};
 
 use crate::ascii::HttpChar;
 use crate::bytes::ByteSearch;
+use crate::error::{Error, ParseErrorKind, ReadError};
 use crate::headers::{Header, HeaderName, HttpVersion, Method, RequestHeader};
 use crate::validate::{HttpValidate, TCHAR};
 
@@ -13,7 +14,7 @@ pub const DEFAULT_MAX_HEADER_SIZE: usize = 8192;
 pub const DEFAULT_MAX_HEADERS: usize = 32;
 
 #[derive(Debug)]
-pub enum RequestError {
+pub(crate) enum RequestError {
     Io(io::Error),
     HeadersTooLarge,
     ConnectionClosed,
@@ -83,6 +84,37 @@ impl From<RequestError> for io::Error {
     }
 }
 
+impl From<RequestError> for Error {
+    fn from(e: RequestError) -> Self {
+        match e {
+            RequestError::Io(e) => Self::Io(e),
+            RequestError::HeadersTooLarge => Self::Parse(ParseErrorKind::HeadersTooLarge),
+            RequestError::ConnectionClosed => Self::Parse(ParseErrorKind::ConnectionClosed),
+            RequestError::NoRequestLine => Self::Parse(ParseErrorKind::NoRequestLine),
+            RequestError::IncompleteHeaders => Self::Parse(ParseErrorKind::IncompleteHeaders),
+            RequestError::MalformedRequestLine => Self::Parse(ParseErrorKind::MalformedRequestLine),
+            RequestError::MalformedRequestTarget => {
+                Self::Parse(ParseErrorKind::MalformedRequestTarget)
+            }
+            RequestError::MalformedHeader => Self::Parse(ParseErrorKind::MalformedHeader),
+            RequestError::UnsupportedMethod => Self::Parse(ParseErrorKind::UnsupportedMethod),
+            RequestError::UnsupportedHttpVersion => {
+                Self::Parse(ParseErrorKind::UnsupportedHttpVersion)
+            }
+            RequestError::TooManyHeaders => Self::Parse(ParseErrorKind::TooManyHeaders),
+            RequestError::MissingHostHeader => Self::Parse(ParseErrorKind::MissingHostHeader),
+            RequestError::DuplicateHeader => Self::Parse(ParseErrorKind::DuplicateHeader),
+            RequestError::ConflictingHeaders => Self::Parse(ParseErrorKind::ConflictingHeaders),
+            RequestError::InvalidContentLength => {
+                Self::Parse(ParseErrorKind::InvalidContentLength)
+            }
+            RequestError::UnsupportedTransferEncoding => {
+                Self::Parse(ParseErrorKind::UnsupportedTransferEncoding)
+            }
+        }
+    }
+}
+
 /// Result of a fused header-line scan: positions of both the colon and the
 /// `\r\n` terminator, found and validated in a single pass.
 struct HeaderLineSpan {
@@ -135,6 +167,128 @@ fn scan_header_line_scalar(
 }
 
 // ---------------------------------------------------------------------------
+// Shared bitmask-based scan_header_line (SSE2 + wasm SIMD)
+// ---------------------------------------------------------------------------
+
+/// Generates a bitmask-based `scan_header_line` using `simd_splat!`,
+/// `simd_load!`, and `simd_mask!` helper macros defined by each call site.
+/// `simd_mask!(chunk, vec)` must return a `u32` bitmask of matching lanes.
+macro_rules! impl_bitmask_scan_header_line {
+    () => {
+        /// Safety: all SIMD loads stay within `buf[i..i+16]`
+        /// where `i + 16 <= buf.len()`.
+        #[inline]
+        pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
+            let len = buf.len();
+            unsafe {
+                let v_cr = simd_splat!(HttpChar::CarriageReturn.as_u8());
+                let v_lf = simd_splat!(HttpChar::LineFeed.as_u8());
+                let v_nul = simd_splat!(HttpChar::Null.as_u8());
+                let v_colon = simd_splat!(HttpChar::Colon.as_u8());
+                let mut i = 0;
+                let mut colon_pos: Option<usize> = None;
+
+                while i + 16 <= len {
+                    let chunk = simd_load!(buf.as_ptr().add(i));
+                    let cr_mask = simd_mask!(chunk, v_cr);
+                    let lf_mask = simd_mask!(chunk, v_lf);
+                    let nul_mask = simd_mask!(chunk, v_nul);
+
+                    if colon_pos.is_none() {
+                        let colon_mask = simd_mask!(chunk, v_colon);
+
+                        if colon_mask != 0 {
+                            let colon_bit = colon_mask.trailing_zeros() as usize;
+                            let cpos = i + colon_bit;
+
+                            if cpos == 0 {
+                                return Err(RequestError::MalformedHeader);
+                            }
+
+                            for j in i..cpos {
+                                if !TCHAR[*buf.get_unchecked(j) as usize] {
+                                    return Err(RequestError::MalformedHeader);
+                                }
+                            }
+
+                            colon_pos = Some(cpos);
+
+                            if cr_mask != 0 {
+                                let cr_bit = cr_mask.trailing_zeros() as usize;
+                                if cr_bit > colon_bit {
+                                    let pos = i + cr_bit;
+                                    let before_cr = (1u32 << cr_bit) - 1;
+                                    let after_colon = !((1u32 << (colon_bit + 1)) - 1);
+                                    let value_mask = before_cr & after_colon;
+                                    if ((nul_mask | lf_mask) & value_mask) != 0 {
+                                        return Err(RequestError::MalformedHeader);
+                                    }
+                                    if pos + 1 < len
+                                        && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
+                                    {
+                                        return Ok(HeaderLineSpan {
+                                            colon: cpos,
+                                            line_end: pos,
+                                        });
+                                    }
+                                    return Err(RequestError::MalformedHeader);
+                                }
+                                return Err(RequestError::MalformedHeader);
+                            }
+
+                            let after_colon = !((1u32 << (colon_bit + 1)) - 1);
+                            if ((nul_mask | lf_mask) & after_colon) != 0 {
+                                return Err(RequestError::MalformedHeader);
+                            }
+
+                            i += 16;
+                            continue;
+                        }
+
+                        if (cr_mask | lf_mask | nul_mask) != 0 {
+                            return Err(RequestError::MalformedHeader);
+                        }
+                        for j in i..i + 16 {
+                            if !TCHAR[*buf.get_unchecked(j) as usize] {
+                                return Err(RequestError::MalformedHeader);
+                            }
+                        }
+                    } else {
+                        if cr_mask != 0 {
+                            let cr_bit = cr_mask.trailing_zeros();
+                            let pos = i + cr_bit as usize;
+
+                            let before_mask = (1u32 << cr_bit) - 1;
+                            if ((nul_mask | lf_mask) & before_mask) != 0 {
+                                return Err(RequestError::MalformedHeader);
+                            }
+
+                            if pos + 1 < len
+                                && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
+                            {
+                                return Ok(HeaderLineSpan {
+                                    colon: colon_pos.unwrap_unchecked(),
+                                    line_end: pos,
+                                });
+                            }
+                            return Err(RequestError::MalformedHeader);
+                        }
+
+                        if (nul_mask | lf_mask) != 0 {
+                            return Err(RequestError::MalformedHeader);
+                        }
+                    }
+
+                    i += 16;
+                }
+
+                scan_header_line_scalar(buf, i, colon_pos)
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // Architecture-specific scan_header_line implementations
 // ---------------------------------------------------------------------------
 
@@ -147,124 +301,29 @@ fn scan_header_line_scalar(
 mod scan_sse2 {
     use std::arch::x86_64::{
         __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-        _mm_setzero_si128,
     };
 
     use super::{HeaderLineSpan, RequestError, scan_header_line_scalar};
     use crate::ascii::HttpChar;
     use crate::validate::TCHAR;
 
-    /// SSE2 fused header line scanner. Uses `movemask` bitmasks to locate
-    /// the colon and `\r\n` while validating name/value bytes in one pass.
-    ///
-    /// Safety: SSE2 is guaranteed on all x86-64 processors.
-    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
-    #[inline]
-    pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
-        let len = buf.len();
-        unsafe {
-            let v_cr = _mm_set1_epi8(HttpChar::CarriageReturn.as_i8());
-            let v_lf = _mm_set1_epi8(HttpChar::LineFeed.as_i8());
-            let v_nul = _mm_setzero_si128();
-            let v_colon = _mm_set1_epi8(HttpChar::Colon.as_i8());
-            let mut i = 0;
-            let mut colon_pos: Option<usize> = None;
-
-            while i + 16 <= len {
-                let chunk = _mm_loadu_si128(buf.as_ptr().add(i).cast::<__m128i>());
-                let cr_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_cr)) as u32;
-                let lf_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_lf)) as u32;
-                let nul_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_nul)) as u32;
-
-                if colon_pos.is_none() {
-                    let colon_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, v_colon)) as u32;
-
-                    if colon_mask != 0 {
-                        let colon_bit = colon_mask.trailing_zeros() as usize;
-                        let cpos = i + colon_bit;
-
-                        if cpos == 0 {
-                            return Err(RequestError::MalformedHeader);
-                        }
-
-                        for j in i..cpos {
-                            if !TCHAR[*buf.get_unchecked(j) as usize] {
-                                return Err(RequestError::MalformedHeader);
-                            }
-                        }
-
-                        colon_pos = Some(cpos);
-
-                        if cr_mask != 0 {
-                            let cr_bit = cr_mask.trailing_zeros() as usize;
-                            if cr_bit > colon_bit {
-                                let pos = i + cr_bit;
-                                let before_cr = (1u32 << cr_bit) - 1;
-                                let after_colon = !((1u32 << (colon_bit + 1)) - 1);
-                                let value_mask = before_cr & after_colon;
-                                if ((nul_mask | lf_mask) & value_mask) != 0 {
-                                    return Err(RequestError::MalformedHeader);
-                                }
-                                if pos + 1 < len
-                                    && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
-                                {
-                                    return Ok(HeaderLineSpan {
-                                        colon: cpos,
-                                        line_end: pos,
-                                    });
-                                }
-                                return Err(RequestError::MalformedHeader);
-                            }
-                            return Err(RequestError::MalformedHeader);
-                        }
-
-                        let after_colon = !((1u32 << (colon_bit + 1)) - 1);
-                        if ((nul_mask | lf_mask) & after_colon) != 0 {
-                            return Err(RequestError::MalformedHeader);
-                        }
-
-                        i += 16;
-                        continue;
-                    }
-
-                    if (cr_mask | lf_mask | nul_mask) != 0 {
-                        return Err(RequestError::MalformedHeader);
-                    }
-                    for j in i..i + 16 {
-                        if !TCHAR[*buf.get_unchecked(j) as usize] {
-                            return Err(RequestError::MalformedHeader);
-                        }
-                    }
-                } else {
-                    if cr_mask != 0 {
-                        let cr_bit = cr_mask.trailing_zeros();
-                        let pos = i + cr_bit as usize;
-
-                        let before_mask = (1u32 << cr_bit) - 1;
-                        if ((nul_mask | lf_mask) & before_mask) != 0 {
-                            return Err(RequestError::MalformedHeader);
-                        }
-
-                        if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
-                            return Ok(HeaderLineSpan {
-                                colon: colon_pos.unwrap_unchecked(),
-                                line_end: pos,
-                            });
-                        }
-                        return Err(RequestError::MalformedHeader);
-                    }
-
-                    if (nul_mask | lf_mask) != 0 {
-                        return Err(RequestError::MalformedHeader);
-                    }
-                }
-
-                i += 16;
-            }
-
-            scan_header_line_scalar(buf, i, colon_pos)
-        }
+    macro_rules! simd_splat {
+        ($val:expr) => {
+            _mm_set1_epi8($val as i8)
+        };
     }
+    macro_rules! simd_load {
+        ($ptr:expr) => {
+            _mm_loadu_si128(($ptr).cast::<__m128i>())
+        };
+    }
+    macro_rules! simd_mask {
+        ($chunk:expr, $vec:expr) => {
+            _mm_movemask_epi8(_mm_cmpeq_epi8($chunk, $vec)) as u32
+        };
+    }
+
+    impl_bitmask_scan_header_line!();
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -277,9 +336,11 @@ mod scan_neon {
 
     /// NEON fused header line scanner. Uses `vmaxvq_u8` to detect whether
     /// interesting bytes (CR, LF, NUL, colon) exist in each 16-byte chunk,
-    /// then falls back to `scan_header_line_scalar` for the exact positions.
-    /// This avoids the NEON movemask gap while still skipping clean chunks
-    /// at SIMD speed.
+    /// then scans the 16-byte window byte-by-byte to extract exact
+    /// positions before continuing SIMD on the next chunk. This avoids
+    /// the NEON movemask gap while still processing multiple SIMD chunks
+    /// per header line (unlike the previous version that bailed to scalar
+    /// for the entire remainder on the first interesting byte).
     ///
     /// Safety: NEON is guaranteed on all aarch64 processors.
     /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
@@ -304,7 +365,7 @@ mod scan_neon {
                 if colon_pos.is_none() {
                     let has_colon = vmaxvq_u8(vceqq_u8(chunk, v_colon)) != 0;
                     if !has_cr && !has_lf && !has_nul && !has_colon {
-                        // No interesting bytes — validate TCHAR for all 16
+                        // No interesting bytes — validate TCHAR for all 16.
                         for j in i..i + 16 {
                             if !TCHAR[*buf.get_unchecked(j) as usize] {
                                 return Err(RequestError::MalformedHeader);
@@ -313,12 +374,83 @@ mod scan_neon {
                         i += 16;
                         continue;
                     }
-                    // Interesting bytes present — scalar walk this chunk
-                    return scan_header_line_scalar(buf, i, colon_pos);
+
+                    // Interesting bytes in this chunk — scan inline to find
+                    // the colon (and possibly CR+LF) within the 16-byte
+                    // window, then continue SIMD on subsequent chunks.
+                    let chunk_end = i + 16;
+                    let mut j = i;
+
+                    // Phase 1: find the colon within this chunk.
+                    if has_colon {
+                        while j < chunk_end {
+                            let b = *buf.get_unchecked(j);
+                            if b == HttpChar::Colon {
+                                if j == 0 {
+                                    return Err(RequestError::MalformedHeader);
+                                }
+                                colon_pos = Some(j);
+                                j += 1;
+                                break;
+                            }
+                            if !TCHAR[b as usize] {
+                                return Err(RequestError::MalformedHeader);
+                            }
+                            j += 1;
+                        }
+                    } else {
+                        // No colon but has CR/LF/NUL — all are invalid
+                        // before the colon.
+                        return Err(RequestError::MalformedHeader);
+                    }
+
+                    // Phase 2: scan value bytes in the rest of this chunk.
+                    while j < chunk_end {
+                        let b = *buf.get_unchecked(j);
+                        if b == HttpChar::CarriageReturn {
+                            if j + 1 < len
+                                && *buf.get_unchecked(j + 1) == HttpChar::LineFeed
+                            {
+                                return Ok(HeaderLineSpan {
+                                    colon: colon_pos.unwrap_unchecked(),
+                                    line_end: j,
+                                });
+                            }
+                            return Err(RequestError::MalformedHeader);
+                        }
+                        if b == HttpChar::LineFeed || b == HttpChar::Null {
+                            return Err(RequestError::MalformedHeader);
+                        }
+                        j += 1;
+                    }
+
+                    i = chunk_end;
+                    continue;
                 }
 
-                // Already have colon — scanning value bytes
+                // Already have colon — scanning value bytes.
                 if has_cr || has_lf || has_nul {
+                    // Scan the 16-byte window to find exact CR position.
+                    for j in i..i + 16 {
+                        let b = *buf.get_unchecked(j);
+                        if b == HttpChar::CarriageReturn {
+                            if j + 1 < len
+                                && *buf.get_unchecked(j + 1) == HttpChar::LineFeed
+                            {
+                                return Ok(HeaderLineSpan {
+                                    colon: colon_pos.unwrap_unchecked(),
+                                    line_end: j,
+                                });
+                            }
+                            return Err(RequestError::MalformedHeader);
+                        }
+                        if b == HttpChar::LineFeed || b == HttpChar::Null {
+                            return Err(RequestError::MalformedHeader);
+                        }
+                    }
+                    // vmaxvq_u8 detected a match, so we must have found it
+                    // and returned/errored above. If not, there is a logic
+                    // error — fall through to scalar as a safety net.
                     return scan_header_line_scalar(buf, i, colon_pos);
                 }
 
@@ -339,116 +471,23 @@ mod scan_wasm {
     use crate::ascii::HttpChar;
     use crate::validate::TCHAR;
 
-    /// wasm SIMD fused header line scanner. `u8x16_bitmask` is equivalent
-    /// to SSE2 `_mm_movemask_epi8`, so this mirrors the SSE2 path.
-    ///
-    /// Safety: All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
-    #[inline]
-    pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
-        let len = buf.len();
-        unsafe {
-            let v_cr = u8x16_splat(HttpChar::CarriageReturn.as_u8());
-            let v_lf = u8x16_splat(HttpChar::LineFeed.as_u8());
-            let v_nul = u8x16_splat(HttpChar::Null.as_u8());
-            let v_colon = u8x16_splat(HttpChar::Colon.as_u8());
-            let mut i = 0;
-            let mut colon_pos: Option<usize> = None;
-
-            while i + 16 <= len {
-                let chunk = v128_load(buf.as_ptr().add(i).cast());
-                let cr_mask = u8x16_bitmask(u8x16_eq(chunk, v_cr)) as u32;
-                let lf_mask = u8x16_bitmask(u8x16_eq(chunk, v_lf)) as u32;
-                let nul_mask = u8x16_bitmask(u8x16_eq(chunk, v_nul)) as u32;
-
-                if colon_pos.is_none() {
-                    let colon_mask = u8x16_bitmask(u8x16_eq(chunk, v_colon)) as u32;
-
-                    if colon_mask != 0 {
-                        let colon_bit = colon_mask.trailing_zeros() as usize;
-                        let cpos = i + colon_bit;
-
-                        if cpos == 0 {
-                            return Err(RequestError::MalformedHeader);
-                        }
-
-                        for j in i..cpos {
-                            if !TCHAR[*buf.get_unchecked(j) as usize] {
-                                return Err(RequestError::MalformedHeader);
-                            }
-                        }
-
-                        colon_pos = Some(cpos);
-
-                        if cr_mask != 0 {
-                            let cr_bit = cr_mask.trailing_zeros() as usize;
-                            if cr_bit > colon_bit {
-                                let pos = i + cr_bit;
-                                let before_cr = (1u32 << cr_bit) - 1;
-                                let after_colon = !((1u32 << (colon_bit + 1)) - 1);
-                                let value_mask = before_cr & after_colon;
-                                if ((nul_mask | lf_mask) & value_mask) != 0 {
-                                    return Err(RequestError::MalformedHeader);
-                                }
-                                if pos + 1 < len
-                                    && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
-                                {
-                                    return Ok(HeaderLineSpan {
-                                        colon: cpos,
-                                        line_end: pos,
-                                    });
-                                }
-                                return Err(RequestError::MalformedHeader);
-                            }
-                            return Err(RequestError::MalformedHeader);
-                        }
-
-                        let after_colon = !((1u32 << (colon_bit + 1)) - 1);
-                        if ((nul_mask | lf_mask) & after_colon) != 0 {
-                            return Err(RequestError::MalformedHeader);
-                        }
-
-                        i += 16;
-                        continue;
-                    }
-
-                    if (cr_mask | lf_mask | nul_mask) != 0 {
-                        return Err(RequestError::MalformedHeader);
-                    }
-                    for j in i..i + 16 {
-                        if !TCHAR[*buf.get_unchecked(j) as usize] {
-                            return Err(RequestError::MalformedHeader);
-                        }
-                    }
-                } else {
-                    if cr_mask != 0 {
-                        let cr_bit = cr_mask.trailing_zeros();
-                        let pos = i + cr_bit as usize;
-
-                        let before_mask = (1u32 << cr_bit) - 1;
-                        if ((nul_mask | lf_mask) & before_mask) != 0 {
-                            return Err(RequestError::MalformedHeader);
-                        }
-
-                        if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
-                            return Ok(HeaderLineSpan {
-                                colon: colon_pos.unwrap_unchecked(),
-                                line_end: pos,
-                            });
-                        }
-                        return Err(RequestError::MalformedHeader);
-                    }
-
-                    if (nul_mask | lf_mask) != 0 {
-                        return Err(RequestError::MalformedHeader);
-                    }
-                }
-
-                i += 16;
-            }
-
-            scan_header_line_scalar(buf, i, colon_pos)
-        }
+    macro_rules! simd_splat {
+        ($val:expr) => {
+            u8x16_splat($val)
+        };
     }
+    macro_rules! simd_load {
+        ($ptr:expr) => {
+            v128_load(($ptr).cast())
+        };
+    }
+    macro_rules! simd_mask {
+        ($chunk:expr, $vec:expr) => {
+            u8x16_bitmask(u8x16_eq($chunk, $vec)) as u32
+        };
+    }
+
+    impl_bitmask_scan_header_line!();
 }
 
 /// Fused single-pass header line scanner. Finds both the colon (`:`) and
@@ -479,37 +518,6 @@ fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, RequestError> {
     )))]
     {
         scan_header_line_scalar(buf, 0, None)
-    }
-}
-
-/// Error from [`Request::read`], preserving how many bytes were read
-/// into the buffer before the failure. This allows callers to recover
-/// partial data (e.g. for logging or connection reuse).
-#[derive(Debug)]
-pub struct ReadError {
-    /// The underlying parse or I/O error.
-    pub error: RequestError,
-    /// Number of bytes written into the buffer before the error.
-    /// The buffer contents `buf[..bytes_read]` are valid but may
-    /// represent an incomplete or malformed request.
-    pub bytes_read: usize,
-}
-
-impl fmt::Display for ReadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.error.fmt(f)
-    }
-}
-
-impl std::error::Error for ReadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.error.source()
-    }
-}
-
-impl From<ReadError> for io::Error {
-    fn from(e: ReadError) -> Self {
-        e.error.into()
     }
 }
 
@@ -552,9 +560,8 @@ impl<const MAX_HDRS: usize> ReadRequest<'_, MAX_HDRS> {
     ///
     /// # Errors
     ///
-    /// Returns [`BodyError`](crate::body::BodyError) if the body is
-    /// malformed, exceeds the default limit, or the connection closes
-    /// prematurely.
+    /// Returns [`Error`] if the body is malformed, exceeds the default
+    /// limit, or the connection closes prematurely.
     ///
     /// # Examples
     ///
@@ -574,7 +581,7 @@ impl<const MAX_HDRS: usize> ReadRequest<'_, MAX_HDRS> {
         &self,
         reader: &mut impl io::BufRead,
         writer: &mut impl io::Write,
-    ) -> Result<u64, crate::body::BodyError> {
+    ) -> Result<u64, Error> {
         self.stream_body_to_limited(reader, writer, crate::body::DEFAULT_MAX_BODY_SIZE)
     }
 
@@ -587,14 +594,14 @@ impl<const MAX_HDRS: usize> ReadRequest<'_, MAX_HDRS> {
     ///
     /// # Errors
     ///
-    /// Returns [`BodyError::BodyTooLarge`](crate::body::BodyError::BodyTooLarge)
+    /// Returns <code>[Error::Body]([BodyErrorKind::BodyTooLarge])</code>
     /// if the body exceeds `max_body_size`.
     pub fn stream_body_to_limited(
         &self,
         reader: &mut impl io::BufRead,
         writer: &mut impl io::Write,
         max_body_size: u64,
-    ) -> Result<u64, crate::body::BodyError> {
+    ) -> Result<u64, Error> {
         crate::body::stream_body(
             reader,
             writer,
@@ -607,6 +614,12 @@ impl<const MAX_HDRS: usize> ReadRequest<'_, MAX_HDRS> {
 
 /// Parse a Content-Length header value as a decimal u64.
 /// Returns `None` for empty, non-numeric, or overflowing values.
+///
+/// Leading zeros are accepted (e.g. `007` → `7`). RFC 7230 does not
+/// forbid them, but be aware that some intermediary proxies may
+/// interpret leading-zero values differently (e.g. as octal). We
+/// accept them because real-world clients occasionally send them and
+/// rejecting would cause unnecessary 400 errors.
 #[inline]
 fn parse_content_length(value: &[u8]) -> Option<u64> {
     if value.is_empty() {
@@ -798,7 +811,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         let header_end = loop {
             if filled >= BUF_SIZE {
                 return Err(ReadError {
-                    error: RequestError::HeadersTooLarge,
+                    error: RequestError::HeadersTooLarge.into(),
                     bytes_read: filled,
                 });
             }
@@ -806,14 +819,14 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             let n = match reader.read(&mut buf[filled..]) {
                 Ok(0) => {
                     return Err(ReadError {
-                        error: RequestError::ConnectionClosed,
+                        error: RequestError::ConnectionClosed.into(),
                         bytes_read: filled,
                     });
                 }
                 Ok(n) => n,
                 Err(e) => {
                     return Err(ReadError {
-                        error: RequestError::Io(e),
+                        error: Error::Io(e),
                         bytes_read: filled,
                     });
                 }
@@ -847,10 +860,15 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     ///
     /// # Errors
     ///
-    /// Returns `RequestError` if the request is malformed, the method is
+    /// Returns [`Error`] if the request is malformed, the method is
     /// unsupported, or the `\r\n\r\n` terminator is missing.
     #[inline]
-    pub fn parse(header_bytes: &'buf [u8]) -> Result<Self, RequestError> {
+    pub fn parse(header_bytes: &'buf [u8]) -> Result<Self, Error> {
+        Self::parse_impl(header_bytes).map_err(Error::from)
+    }
+
+    /// Internal parse returning the crate-internal `RequestError`.
+    fn parse_impl(header_bytes: &'buf [u8]) -> Result<Self, RequestError> {
         // Compile-time guarantee that header indices fit in u8.
         const { assert!(MAX_HDRS < u8::MAX as usize, "MAX_HDRS must be <= 254") }
         let line_end = header_bytes
@@ -901,10 +919,12 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         while pos < header_bytes.len() {
             let remaining = &header_bytes[pos..];
 
-            // Check for empty line (header terminator \r\n)
+            // Check for empty line (header terminator \r\n).
+            // The length check above guarantees [0] and [1] are in bounds;
+            // LLVM elides the bounds checks anyway.
             if remaining.len() >= 2
-                && unsafe { *remaining.get_unchecked(0) } == HttpChar::CarriageReturn
-                && unsafe { *remaining.get_unchecked(1) } == HttpChar::LineFeed
+                && remaining[0] == HttpChar::CarriageReturn
+                && remaining[1] == HttpChar::LineFeed
             {
                 found_end = true;
                 break;
@@ -1010,6 +1030,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{Error, ParseErrorKind};
     use crate::headers::RequestHeader;
 
     // -----------------------------------------------------------------------
@@ -1129,7 +1150,7 @@ mod tests {
     fn rejects_duplicate_host() {
         let raw = b"GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::DuplicateHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::DuplicateHeader)));
     }
 
     #[test]
@@ -1137,7 +1158,7 @@ mod tests {
         let raw =
             b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::DuplicateHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::DuplicateHeader)));
     }
 
     // -----------------------------------------------------------------------
@@ -1257,7 +1278,7 @@ mod tests {
         for method in [b"CONNECT" as &[u8], b"TRACE", b"FOOBAR"] {
             let raw = [method, b" /path HTTP/1.1\r\nHost: localhost\r\n\r\n"].concat();
             let err = Request::<DEFAULT_MAX_HEADERS>::parse(&raw).unwrap_err();
-            assert!(matches!(err, RequestError::UnsupportedMethod));
+            assert!(matches!(err, Error::Parse(ParseErrorKind::UnsupportedMethod)));
         }
     }
 
@@ -1291,39 +1312,39 @@ mod tests {
     #[test]
     fn empty_input() {
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(b"").unwrap_err();
-        assert!(matches!(err, RequestError::NoRequestLine));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::NoRequestLine)));
     }
 
     #[test]
     fn no_crlf_in_input() {
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(b"GET / HTTP/1.1").unwrap_err();
-        assert!(matches!(err, RequestError::NoRequestLine));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::NoRequestLine)));
     }
 
     #[test]
     fn request_line_no_spaces() {
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(b"GARBAGE\r\n\r\n").unwrap_err();
-        assert!(matches!(err, RequestError::MalformedRequestLine));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestLine)));
     }
 
     #[test]
     fn request_line_one_space_only() {
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(b"GET /path\r\n\r\n").unwrap_err();
-        assert!(matches!(err, RequestError::MalformedRequestLine));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestLine)));
     }
 
     #[test]
     fn rejects_invalid_http_version() {
         let raw = b"GET / HTTP/2.0\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::UnsupportedHttpVersion));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::UnsupportedHttpVersion)));
     }
 
     #[test]
     fn rejects_non_http_protocol() {
         let raw = b"GET / SMTP/1.0\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::UnsupportedHttpVersion));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::UnsupportedHttpVersion)));
     }
 
     #[test]
@@ -1347,21 +1368,21 @@ mod tests {
     fn rejects_path_with_null_byte() {
         let raw = b"GET /file.txt\x00.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MalformedRequestTarget));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestTarget)));
     }
 
     #[test]
     fn rejects_path_with_control_chars() {
         let raw = b"GET /bad\x01path HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MalformedRequestTarget));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestTarget)));
     }
 
     #[test]
     fn rejects_incomplete_headers() {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::IncompleteHeaders));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::IncompleteHeaders)));
     }
 
     // -----------------------------------------------------------------------
@@ -1372,35 +1393,35 @@ mod tests {
     fn rejects_header_without_colon() {
         let raw = b"GET / HTTP/1.1\r\nNoColonHere\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MalformedHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedHeader)));
     }
 
     #[test]
     fn rejects_header_name_with_space() {
         let raw = b"GET / HTTP/1.1\r\nBad Name: value\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MalformedHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedHeader)));
     }
 
     #[test]
     fn rejects_empty_header_name() {
         let raw = b"GET / HTTP/1.1\r\n: value\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MalformedHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedHeader)));
     }
 
     #[test]
     fn rejects_header_name_with_control_char() {
         let raw = b"GET / HTTP/1.1\r\nBad\x01Name: value\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MalformedHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedHeader)));
     }
 
     #[test]
     fn rejects_header_value_with_nul() {
         let raw = b"GET / HTTP/1.1\r\nHost: bad\x00value\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MalformedHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedHeader)));
     }
 
     #[test]
@@ -1439,7 +1460,7 @@ mod tests {
     fn too_many_headers_returns_error() {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nA: 1\r\nB: 2\r\n\r\n";
         let err = Request::<2>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::TooManyHeaders));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::TooManyHeaders)));
     }
 
     #[test]
@@ -1487,7 +1508,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(b"" as &[u8]);
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
         let err = Request::<DEFAULT_MAX_HEADERS>::read(&mut cursor, &mut buf).unwrap_err();
-        assert!(matches!(err.error, RequestError::ConnectionClosed));
+        assert!(matches!(err.error, Error::Parse(ParseErrorKind::ConnectionClosed)));
         assert_eq!(err.bytes_read, 0);
     }
 
@@ -1497,7 +1518,7 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&data[..]);
         let mut buf = [0u8; 32];
         let err = Request::<DEFAULT_MAX_HEADERS>::read(&mut cursor, &mut buf).unwrap_err();
-        assert!(matches!(err.error, RequestError::HeadersTooLarge));
+        assert!(matches!(err.error, Error::Parse(ParseErrorKind::HeadersTooLarge)));
         assert_eq!(err.bytes_read, 32);
     }
 
@@ -1508,57 +1529,63 @@ mod tests {
     #[test]
     fn error_display_messages() {
         assert_eq!(
-            RequestError::HeadersTooLarge.to_string(),
+            ParseErrorKind::HeadersTooLarge.to_string(),
             "headers too large"
         );
         assert_eq!(
-            RequestError::ConnectionClosed.to_string(),
+            ParseErrorKind::ConnectionClosed.to_string(),
             "connection closed before headers complete"
         );
-        assert_eq!(RequestError::NoRequestLine.to_string(), "no request line");
         assert_eq!(
-            RequestError::IncompleteHeaders.to_string(),
+            ParseErrorKind::NoRequestLine.to_string(),
+            "no request line"
+        );
+        assert_eq!(
+            ParseErrorKind::IncompleteHeaders.to_string(),
             "headers not terminated by \\r\\n\\r\\n"
         );
         assert_eq!(
-            RequestError::MalformedRequestLine.to_string(),
+            ParseErrorKind::MalformedRequestLine.to_string(),
             "malformed request line"
         );
         assert_eq!(
-            RequestError::MalformedRequestTarget.to_string(),
+            ParseErrorKind::MalformedRequestTarget.to_string(),
             "request target contains invalid byte"
         );
         assert_eq!(
-            RequestError::UnsupportedMethod.to_string(),
+            ParseErrorKind::UnsupportedMethod.to_string(),
             "unsupported method"
         );
         assert_eq!(
-            RequestError::UnsupportedHttpVersion.to_string(),
+            ParseErrorKind::UnsupportedHttpVersion.to_string(),
             "unsupported HTTP version"
         );
-        assert_eq!(RequestError::TooManyHeaders.to_string(), "too many headers");
         assert_eq!(
-            RequestError::MalformedHeader.to_string(),
+            ParseErrorKind::TooManyHeaders.to_string(),
+            "too many headers"
+        );
+        assert_eq!(
+            ParseErrorKind::MalformedHeader.to_string(),
             "malformed header line"
         );
         assert_eq!(
-            RequestError::MissingHostHeader.to_string(),
+            ParseErrorKind::MissingHostHeader.to_string(),
             "missing required Host header"
         );
         assert_eq!(
-            RequestError::DuplicateHeader.to_string(),
+            ParseErrorKind::DuplicateHeader.to_string(),
             "duplicate header not allowed"
         );
         assert_eq!(
-            RequestError::ConflictingHeaders.to_string(),
+            ParseErrorKind::ConflictingHeaders.to_string(),
             "conflicting Transfer-Encoding and Content-Length"
         );
         assert_eq!(
-            RequestError::InvalidContentLength.to_string(),
+            ParseErrorKind::InvalidContentLength.to_string(),
             "invalid Content-Length value"
         );
         assert_eq!(
-            RequestError::UnsupportedTransferEncoding.to_string(),
+            ParseErrorKind::UnsupportedTransferEncoding.to_string(),
             "unsupported Transfer-Encoding (only chunked is supported)"
         );
     }
@@ -1571,7 +1598,7 @@ mod tests {
     fn http11_requires_host_header() {
         let raw = b"GET / HTTP/1.1\r\nAccept: text/html\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MissingHostHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MissingHostHeader)));
     }
 
     #[test]
@@ -1589,14 +1616,14 @@ mod tests {
     fn rejects_transfer_encoding_with_content_length() {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::ConflictingHeaders));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::ConflictingHeaders)));
     }
 
     #[test]
     fn rejects_duplicate_transfer_encoding() {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::DuplicateHeader));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::DuplicateHeader)));
     }
 
     #[test]
@@ -1609,7 +1636,7 @@ mod tests {
             .concat();
             let err = Request::<DEFAULT_MAX_HEADERS>::parse(&raw).unwrap_err();
             assert!(
-                matches!(err, RequestError::ConflictingHeaders),
+                matches!(err, Error::Parse(ParseErrorKind::ConflictingHeaders)),
                 "{} should reject Transfer-Encoding",
                 std::str::from_utf8(method).unwrap()
             );
@@ -1640,28 +1667,28 @@ mod tests {
     fn rejects_invalid_content_length() {
         let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::InvalidContentLength));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::InvalidContentLength)));
     }
 
     #[test]
     fn rejects_negative_content_length() {
         let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::InvalidContentLength));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::InvalidContentLength)));
     }
 
     #[test]
     fn rejects_empty_content_length() {
         let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: \r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::InvalidContentLength));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::InvalidContentLength)));
     }
 
     #[test]
     fn rejects_unsupported_transfer_encoding() {
         let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::UnsupportedTransferEncoding));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::UnsupportedTransferEncoding)));
     }
 
     #[test]
@@ -1679,7 +1706,7 @@ mod tests {
     fn rejects_double_space_in_request_line() {
         let raw = b"GET  /path HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, RequestError::MalformedRequestTarget));
+        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestTarget)));
     }
 
     #[test]
@@ -1688,7 +1715,8 @@ mod tests {
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
         assert!(matches!(
             err,
-            RequestError::MalformedRequestTarget | RequestError::UnsupportedHttpVersion
+            Error::Parse(ParseErrorKind::MalformedRequestTarget)
+                | Error::Parse(ParseErrorKind::UnsupportedHttpVersion)
         ));
     }
 
@@ -1708,7 +1736,8 @@ mod tests {
 
     #[test]
     fn error_converts_to_io_error() {
-        let io_err: std::io::Error = RequestError::UnsupportedMethod.into();
+        let err = Error::Parse(ParseErrorKind::UnsupportedMethod);
+        let io_err: std::io::Error = err.into();
         assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
     }
 

@@ -147,6 +147,15 @@ impl<'a> Header<'a> {
 /// The enum exists so that the type system enforces method validation at
 /// parse time — a `Method` value is proof that the raw bytes were a
 /// recognised method.
+///
+/// CONNECT and TRACE are intentionally **not** included:
+///
+/// - **TRACE** enables cross-site tracing (XST) attacks — an attacker
+///   can steal `Authorization` / `Cookie` values reflected in the
+///   response body. Most production servers disable it.
+/// - **CONNECT** requests proxy tunneling, which changes the connection
+///   semantics entirely (the server becomes a TCP relay) and is out of
+///   scope for a request parser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
