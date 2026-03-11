@@ -404,9 +404,10 @@ fn stream_body_impl<const CHUNK_LINE_BUF: usize>(
         BodyKind::Chunked => {
             // For chunked encoding, prefetch may contain partial chunk
             // framing, so we must feed it through the chunk decoder.
-            // Use a BufReader over the chain to provide BufRead.
+            // Chain<Cursor, &mut impl BufRead> implements BufRead directly
+            // since both sides implement BufRead — no extra BufReader needed.
             let cursor = io::Cursor::new(prefetch);
-            let mut source = io::BufReader::new(cursor.chain(reader));
+            let mut source = cursor.chain(reader);
             stream_chunked::<CHUNK_LINE_BUF>(&mut source, writer, max_body_size)
         }
     }

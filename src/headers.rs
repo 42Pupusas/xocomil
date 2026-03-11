@@ -75,6 +75,11 @@ impl<'name> HeaderName<'name> for ResponseHeader {
     fn as_header_bytes(self) -> &'name [u8] {
         self.as_bytes()
     }
+
+    #[inline]
+    fn known_index(self) -> Option<usize> {
+        Some(self as usize)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -706,6 +711,14 @@ pub enum ResponseHeader {
 }
 
 impl ResponseHeader {
+    /// Total number of variants — used to size O(1) lookup tables.
+    #[allow(dead_code)]
+    pub(crate) const COUNT: usize = 13;
+
+    // Compile-time check: if you add a variant, update COUNT.
+    #[allow(dead_code)]
+    const _ASSERT_COUNT: () = assert!(Self::AccessControlAllowOrigin as usize + 1 == Self::COUNT);
+
     #[inline]
     #[must_use]
     pub const fn as_str(self) -> &'static str {

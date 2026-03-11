@@ -25,6 +25,7 @@ use crate::validate::TCHAR;
 
 /// Result of a fused header-line scan: positions of both the colon and the
 /// `\r\n` terminator, found and validated in a single pass.
+#[derive(Debug)]
 pub struct HeaderLineSpan {
     pub colon: usize,
     pub line_end: usize,
@@ -384,6 +385,145 @@ mod scan_wasm {
     }
 
     impl_bitmask_scan_header_line!();
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- Basic scanning ------------------------------------------------------
+
+    #[test]
+    fn simple_header_line() {
+        let span = scan_header_line(b"Host: localhost\r\n").unwrap();
+        assert_eq!(span.colon, 4);
+        assert_eq!(span.line_end, 15);
+    }
+
+    #[test]
+    fn header_with_no_value() {
+        let span = scan_header_line(b"X-Empty:\r\n").unwrap();
+        assert_eq!(span.colon, 7);
+        assert_eq!(span.line_end, 8);
+    }
+
+    #[test]
+    fn header_with_spaces_in_value() {
+        let span = scan_header_line(b"Content-Type: text/html; charset=utf-8\r\n").unwrap();
+        assert_eq!(span.colon, 12);
+        assert_eq!(span.line_end, 38);
+    }
+
+    #[test]
+    fn header_with_colon_in_value() {
+        let span = scan_header_line(b"X-Url: http://example.com:8080\r\n").unwrap();
+        assert_eq!(span.colon, 5);
+        assert_eq!(span.line_end, 30);
+    }
+
+    // -- SIMD boundary cases -------------------------------------------------
+
+    #[test]
+    fn colon_at_simd_boundary() {
+        // Header name exactly 15 bytes, colon at position 15
+        let span = scan_header_line(b"X-Long-Name-Hdr: val\r\n").unwrap();
+        assert_eq!(span.colon, 15);
+    }
+
+    #[test]
+    fn crlf_at_simd_boundary() {
+        // Build a header where \r\n lands at positions 15-16
+        let buf = b"X-H: 0123456789\r\n";
+        let span = scan_header_line(buf).unwrap();
+        assert_eq!(span.line_end, 15);
+    }
+
+    #[test]
+    fn header_spanning_two_simd_chunks() {
+        // >32 bytes to exercise two full SIMD chunks + scalar tail
+        let buf = b"X-Very-Long-Header-Name-Here: some-value-that-is-long\r\n";
+        let span = scan_header_line(buf).unwrap();
+        assert_eq!(span.colon, 28);
+        assert_eq!(span.line_end, 53);
+    }
+
+    #[test]
+    fn short_header_in_scalar_path() {
+        let span = scan_header_line(b"A: b\r\n").unwrap();
+        assert_eq!(span.colon, 1);
+        assert_eq!(span.line_end, 4);
+    }
+
+    // -- Error cases ---------------------------------------------------------
+
+    #[test]
+    fn rejects_empty_header_name() {
+        let err = scan_header_line(b": value\r\n").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    #[test]
+    fn rejects_no_colon() {
+        let err = scan_header_line(b"NoColonHere\r\n").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    #[test]
+    fn rejects_space_in_header_name() {
+        let err = scan_header_line(b"Bad Name: val\r\n").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    #[test]
+    fn rejects_nul_in_value() {
+        let err = scan_header_line(b"X: val\x00ue\r\n").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    #[test]
+    fn rejects_bare_lf_in_value() {
+        let err = scan_header_line(b"X: val\nue\r\n").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    #[test]
+    fn rejects_bare_cr_in_value() {
+        let err = scan_header_line(b"X: val\rue\r\n").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    #[test]
+    fn rejects_missing_lf_after_cr() {
+        let err = scan_header_line(b"X: value\rX").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    #[test]
+    fn rejects_no_terminator() {
+        let err = scan_header_line(b"X: value").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    #[test]
+    fn rejects_control_char_in_name() {
+        let err = scan_header_line(b"X\x01Y: val\r\n").unwrap_err();
+        assert_eq!(err, ParseErrorKind::MalformedHeader);
+    }
+
+    // -- obs-fold handling ----------------------------------------------------
+
+    #[test]
+    fn terminates_at_first_crlf() {
+        // scan_header_line terminates at the first \r\n — obs-fold
+        // rejection is handled by the caller (parse_headers).
+        let span = scan_header_line(b"X: first\r\n second\r\n").unwrap();
+        assert_eq!(span.colon, 1);
+        assert_eq!(span.line_end, 8);
+    }
 }
 
 /// Fused single-pass header line scanner. Finds both the colon (`:`) and

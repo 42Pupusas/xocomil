@@ -108,6 +108,39 @@ impl fmt::Display for BodyErrorKind {
 }
 
 // ---------------------------------------------------------------------------
+// ResponseErrorKind
+// ---------------------------------------------------------------------------
+
+/// What went wrong when building an HTTP response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResponseErrorKind {
+    /// Response header capacity exceeded.
+    HeaderCapacityExceeded,
+    /// Response header name contains invalid bytes.
+    InvalidHeaderName,
+    /// Response header value contains forbidden bytes (NUL, CR, or LF).
+    InvalidHeaderValue,
+    /// Duplicate Content-Length header.
+    DuplicateContentLength,
+}
+
+impl fmt::Display for ResponseErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HeaderCapacityExceeded => f.write_str("response header capacity exceeded"),
+            Self::InvalidHeaderName => {
+                f.write_str("response header name contains invalid byte")
+            }
+            Self::InvalidHeaderValue => {
+                f.write_str("response header value contains forbidden byte (NUL, CR, or LF)")
+            }
+            Self::DuplicateContentLength => f.write_str("duplicate Content-Length header"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Error
 // ---------------------------------------------------------------------------
 
@@ -126,6 +159,7 @@ impl fmt::Display for BodyErrorKind {
 ///         Error::Parse(ParseErrorKind::HeadersTooLarge) => 431,
 ///         Error::Parse(_) => 400,
 ///         Error::Body(_) => 400,
+///         Error::Response(_) => 400,
 ///         Error::Io(_) => 500,
 ///     }
 /// }
@@ -138,6 +172,8 @@ pub enum Error {
     Parse(ParseErrorKind),
     /// A body reading or decoding error.
     Body(BodyErrorKind),
+    /// A response building error.
+    Response(ResponseErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -146,6 +182,7 @@ impl fmt::Display for Error {
             Self::Io(e) => fmt::Display::fmt(e, f),
             Self::Parse(k) => fmt::Display::fmt(k, f),
             Self::Body(k) => fmt::Display::fmt(k, f),
+            Self::Response(k) => fmt::Display::fmt(k, f),
         }
     }
 }
@@ -177,10 +214,17 @@ impl From<BodyErrorKind> for Error {
     }
 }
 
+impl From<ResponseErrorKind> for Error {
+    fn from(k: ResponseErrorKind) -> Self {
+        Self::Response(k)
+    }
+}
+
 impl From<Error> for io::Error {
     fn from(e: Error) -> Self {
         match e {
             Error::Io(e) => e,
+            Error::Response(_) => Self::new(io::ErrorKind::InvalidInput, e),
             other => Self::new(io::ErrorKind::InvalidData, other),
         }
     }

@@ -1,13 +1,14 @@
 use std::io::{self, Read, Write};
 
 use crate::ascii::HttpChar;
-use crate::error::Error;
+use crate::error::{Error, ResponseErrorKind};
 use crate::headers::{Header, HeaderName, StatusCode};
 use crate::validate::HttpValidate;
 
 /// Format a `usize` as decimal digits on the stack (no heap allocation).
 /// Returns a `(buffer, start)` pair; the formatted bytes are `buffer[start..]`.
 #[inline]
+#[must_use]
 #[allow(clippy::cast_possible_truncation)]
 const fn format_usize(n: usize) -> FormattedUsize {
     let mut buf = [0u8; 20]; // usize::MAX is at most 20 digits
@@ -143,36 +144,20 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
         value: &'resp [u8],
     ) -> Result<&mut Self, Error> {
         if self.header_count >= MAX_HDRS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "response header capacity exceeded",
-            )
-            .into());
+            return Err(ResponseErrorKind::HeaderCapacityExceeded.into());
         }
         let name_bytes = name.as_header_bytes();
         if !name_bytes.is_valid_token() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "response header name contains invalid byte",
-            )
-            .into());
+            return Err(ResponseErrorKind::InvalidHeaderName.into());
         }
         if !value.is_valid_header_value() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "response header value contains forbidden byte (NUL, CR, or LF)",
-            )
-            .into());
+            return Err(ResponseErrorKind::InvalidHeaderValue.into());
         }
         // Reject duplicate Content-Length headers — ambiguous framing that
         // downstream parsers may resolve inconsistently. O(1) via index.
         if name_bytes.eq_ignore_ascii_case(b"Content-Length") {
             if self.content_length_idx.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "duplicate Content-Length header",
-                )
-                .into());
+                return Err(ResponseErrorKind::DuplicateContentLength.into());
             }
             self.content_length_idx = Some(self.header_count);
         }
@@ -308,6 +293,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ResponseErrorKind;
     use crate::headers::ResponseHeader;
 
     /// Helper: write response with body to a Vec and return as String.
@@ -513,8 +499,11 @@ mod tests {
         let mut resp = Response::<2>::new(StatusCode::Ok);
         resp.header("A", b"1").unwrap();
         resp.header("B", b"2").unwrap();
-        let result = resp.header("C", b"3");
-        assert!(result.is_err());
+        let err = resp.header("C", b"3").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::HeaderCapacityExceeded)
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -524,44 +513,73 @@ mod tests {
     #[test]
     fn rejects_value_with_crlf_injection() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        let result = resp.header("Content-Type", b"text/html\r\nX-Injected: evil");
-        assert!(result.is_err());
+        let err = resp
+            .header("Content-Type", b"text/html\r\nX-Injected: evil")
+            .err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::InvalidHeaderValue)
+        ));
     }
 
     #[test]
     fn rejects_value_with_nul() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        assert!(resp.header("X-Bad", b"val\x00ue").is_err());
+        let err = resp.header("X-Bad", b"val\x00ue").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::InvalidHeaderValue)
+        ));
     }
 
     #[test]
     fn rejects_value_with_bare_cr() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        assert!(resp.header("X-Bad", b"val\rue").is_err());
+        let err = resp.header("X-Bad", b"val\rue").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::InvalidHeaderValue)
+        ));
     }
 
     #[test]
     fn rejects_value_with_bare_lf() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        assert!(resp.header("X-Bad", b"val\nue").is_err());
+        let err = resp.header("X-Bad", b"val\nue").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::InvalidHeaderValue)
+        ));
     }
 
     #[test]
     fn rejects_invalid_header_name() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        assert!(resp.header("Bad Name", b"value").is_err());
+        let err = resp.header("Bad Name", b"value").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::InvalidHeaderName)
+        ));
     }
 
     #[test]
     fn rejects_header_name_with_crlf() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        assert!(resp.header("Bad\r\nName", b"value").is_err());
+        let err = resp.header("Bad\r\nName", b"value").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::InvalidHeaderName)
+        ));
     }
 
     #[test]
     fn rejects_empty_header_name() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        assert!(resp.header("", b"value").is_err());
+        let err = resp.header("", b"value").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::InvalidHeaderName)
+        ));
     }
 
     #[test]
@@ -574,7 +592,11 @@ mod tests {
     fn builder_recovers_from_error() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         // Invalid header fails but doesn't consume the builder
-        assert!(resp.header("Bad Name", b"value").is_err());
+        let err = resp.header("Bad Name", b"value").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::InvalidHeaderName)
+        ));
         // Builder is still usable
         resp.header("Good-Name", b"value").unwrap();
         let rendered = render(resp, b"");
@@ -712,13 +734,21 @@ mod tests {
     fn rejects_duplicate_content_length_header() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Content-Length", b"5").unwrap();
-        assert!(resp.header("Content-Length", b"10").is_err());
+        let err = resp.header("Content-Length", b"10").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::DuplicateContentLength)
+        ));
     }
 
     #[test]
     fn rejects_duplicate_content_length_case_insensitive() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Content-Length", b"5").unwrap();
-        assert!(resp.header("content-length", b"5").is_err());
+        let err = resp.header("content-length", b"5").err().expect("expected error");
+        assert!(matches!(
+            err,
+            Error::Response(ResponseErrorKind::DuplicateContentLength)
+        ));
     }
 }

@@ -30,8 +30,8 @@ pub trait ByteSearch {
 /// the architecture-specific intrinsics before invoking this macro.
 macro_rules! impl_bitmask_byte_search {
     () => {
-        /// Safety: all SIMD loads stay within `buf[i..i+16]`
-        /// where `i + 16 <= buf.len()`.
+        /// Safety: SIMD loads stay within `buf[i..i+16]` where `i + 16 <= len`.
+        /// Scalar tail uses `get_unchecked(i)` where `i < len` (loop guard).
         #[inline]
         pub(super) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
             let len = buf.len();
@@ -59,8 +59,10 @@ macro_rules! impl_bitmask_byte_search {
             }
         }
 
-        /// Safety: `end = buf.len() - 1`, so `pos + 1` is always in bounds
-        /// when `pos < end`.
+        /// Safety: SIMD loads stay within `buf[i..i+16]` where `i + 16 <= len`.
+        /// `end = buf.len() - 1`, so `pos + 1` is always in bounds when `pos < end`.
+        /// Scalar tail uses `get_unchecked(i)` and `get_unchecked(i+1)` where
+        /// `i < end` (loop guard) and `end = len - 1`, so both accesses are in bounds.
         #[inline]
         pub(super) fn find_crlf(buf: &[u8], start: usize, end: usize) -> Option<usize> {
             let len = buf.len();
@@ -97,8 +99,11 @@ macro_rules! impl_bitmask_byte_search {
             }
         }
 
-        /// Safety: `end = buf.len() - 3`, so `pos + 1..pos + 3` is always
-        /// in bounds when `pos < end`.
+        /// Safety: SIMD loads stay within `buf[i..i+16]` where `i + 16 <= len`.
+        /// `end = buf.len() - 3`, so `pos + 1..pos + 3` is always in bounds
+        /// when `pos < end`.
+        /// Scalar tail uses `get_unchecked(i..i+3)` where `i < end` (loop guard)
+        /// and `end = len - 3`, so all four accesses are in bounds.
         #[inline]
         pub(super) fn find_header_end(buf: &[u8], start: usize, end: usize) -> Option<usize> {
             let len = buf.len();
@@ -186,7 +191,8 @@ mod neon {
     use crate::ascii::HttpChar;
 
     /// Safety: NEON is guaranteed on all aarch64 processors.
-    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
+    /// SIMD loads stay within `buf[i..i+16]` where `i + 16 <= len`.
+    /// Scalar tail uses `get_unchecked(i)` where `i < len` (loop guard).
     #[inline]
     pub(super) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
         let len = buf.len();
@@ -218,7 +224,10 @@ mod neon {
         }
     }
 
-    /// Safety: NEON is guaranteed. `end = buf.len() - 1`.
+    /// Safety: NEON is guaranteed. SIMD loads stay within `buf[i..i+16]`
+    /// where `i + 16 <= len`. `end = buf.len() - 1`, so `j + 1` is in
+    /// bounds when `j < end`. Scalar tail: `get_unchecked(i)` and
+    /// `get_unchecked(i+1)` where `i < end = len - 1`.
     #[inline]
     pub(super) fn find_crlf(buf: &[u8], start: usize, end: usize) -> Option<usize> {
         let len = buf.len();
@@ -255,7 +264,10 @@ mod neon {
         }
     }
 
-    /// Safety: NEON is guaranteed. `end = buf.len() - 3`.
+    /// Safety: NEON is guaranteed. SIMD loads stay within `buf[i..i+16]`
+    /// where `i + 16 <= len`. `end = buf.len() - 3`, so `j + 1..j + 3`
+    /// is in bounds when `j < end`. Scalar tail: `get_unchecked(i..i+3)`
+    /// where `i < end = len - 3`.
     #[inline]
     pub(super) fn find_header_end(buf: &[u8], start: usize, end: usize) -> Option<usize> {
         let len = buf.len();
@@ -443,6 +455,190 @@ macro_rules! dispatch_find_header_end {
             scalar::find_header_end($buf, $start, $end)
         }
     }};
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -- find_byte -----------------------------------------------------------
+
+    #[test]
+    fn find_byte_empty() {
+        assert_eq!(b"".find_byte(b'x'), None);
+    }
+
+    #[test]
+    fn find_byte_single_match() {
+        assert_eq!(b"x".find_byte(b'x'), Some(0));
+    }
+
+    #[test]
+    fn find_byte_single_no_match() {
+        assert_eq!(b"a".find_byte(b'x'), None);
+    }
+
+    #[test]
+    fn find_byte_at_simd_boundary() {
+        // Exactly 16 bytes, needle at each position
+        for pos in 0..16 {
+            let mut buf = [b'.'; 16];
+            buf[pos] = b'x';
+            assert_eq!(buf.find_byte(b'x'), Some(pos), "pos={pos}");
+        }
+    }
+
+    #[test]
+    fn find_byte_in_scalar_tail() {
+        // 17 bytes: first 16 are misses, needle at position 16
+        let mut buf = [b'.'; 17];
+        buf[16] = b'x';
+        assert_eq!(buf.find_byte(b'x'), Some(16));
+    }
+
+    #[test]
+    fn find_byte_across_two_simd_chunks() {
+        // 33 bytes, needle in second chunk
+        let mut buf = [b'.'; 33];
+        buf[20] = b'x';
+        assert_eq!(buf.find_byte(b'x'), Some(20));
+    }
+
+    #[test]
+    fn find_byte_no_match_large() {
+        let buf = [b'.'; 64];
+        assert_eq!(buf.find_byte(b'x'), None);
+    }
+
+    // -- find_crlf -----------------------------------------------------------
+
+    #[test]
+    fn find_crlf_empty() {
+        assert_eq!(b"".find_crlf(0), None);
+    }
+
+    #[test]
+    fn find_crlf_single_byte() {
+        assert_eq!(b"\r".find_crlf(0), None);
+    }
+
+    #[test]
+    fn find_crlf_at_start() {
+        assert_eq!(b"\r\nrest".find_crlf(0), Some(0));
+    }
+
+    #[test]
+    fn find_crlf_at_simd_boundary() {
+        // CRLF at positions 14-15 (end of first 16-byte chunk)
+        let mut buf = [b'.'; 16];
+        buf[14] = b'\r';
+        buf[15] = b'\n';
+        assert_eq!(buf.find_crlf(0), Some(14));
+    }
+
+    #[test]
+    fn find_crlf_spanning_simd_boundary() {
+        // CR at position 15, LF at position 16
+        let mut buf = [b'.'; 17];
+        buf[15] = b'\r';
+        buf[16] = b'\n';
+        assert_eq!(buf.find_crlf(0), Some(15));
+    }
+
+    #[test]
+    fn find_crlf_in_scalar_tail() {
+        let mut buf = [b'.'; 19];
+        buf[17] = b'\r';
+        buf[18] = b'\n';
+        assert_eq!(buf.find_crlf(0), Some(17));
+    }
+
+    #[test]
+    fn find_crlf_bare_cr_no_lf() {
+        let mut buf = [b'.'; 5];
+        buf[2] = b'\r';
+        assert_eq!(buf.find_crlf(0), None);
+    }
+
+    #[test]
+    fn find_crlf_with_start_offset() {
+        let buf = b"first\r\nsecond\r\n";
+        assert_eq!(buf.find_crlf(0), Some(5));
+        assert_eq!(buf.find_crlf(6), Some(13));
+    }
+
+    // -- find_header_end -----------------------------------------------------
+
+    #[test]
+    fn find_header_end_empty() {
+        assert_eq!(b"".find_header_end(0), None);
+    }
+
+    #[test]
+    fn find_header_end_too_short() {
+        assert_eq!(b"\r\n\r".find_header_end(0), None);
+    }
+
+    #[test]
+    fn find_header_end_exact() {
+        assert_eq!(b"\r\n\r\n".find_header_end(0), Some(4));
+    }
+
+    #[test]
+    fn find_header_end_after_headers() {
+        let buf = b"Host: localhost\r\n\r\nbody";
+        assert_eq!(buf.find_header_end(0), Some(19));
+    }
+
+    #[test]
+    fn find_header_end_at_simd_boundary() {
+        // \r\n\r\n starting at position 12 (within first 16 bytes)
+        let mut buf = [b'.'; 20];
+        buf[12] = b'\r';
+        buf[13] = b'\n';
+        buf[14] = b'\r';
+        buf[15] = b'\n';
+        assert_eq!(buf.find_header_end(0), Some(16));
+    }
+
+    #[test]
+    fn find_header_end_spanning_simd_boundary() {
+        // \r\n\r\n starting at position 14 (spans into scalar tail)
+        let mut buf = [b'.'; 20];
+        buf[14] = b'\r';
+        buf[15] = b'\n';
+        buf[16] = b'\r';
+        buf[17] = b'\n';
+        assert_eq!(buf.find_header_end(0), Some(18));
+    }
+
+    #[test]
+    fn find_header_end_in_scalar_tail() {
+        let mut buf = [b'.'; 21];
+        buf[17] = b'\r';
+        buf[18] = b'\n';
+        buf[19] = b'\r';
+        buf[20] = b'\n';
+        assert_eq!(buf.find_header_end(0), Some(21));
+    }
+
+    #[test]
+    fn find_header_end_with_start_offset() {
+        let buf = b"GET / HTTP/1.1\r\nHost: h\r\n\r\n";
+        assert_eq!(buf.find_header_end(0), Some(27));
+        // Starting after "Host" header line still finds it
+        assert_eq!(buf.find_header_end(16), Some(27));
+    }
+
+    #[test]
+    fn find_header_end_no_match() {
+        let buf = b"GET / HTTP/1.1\r\nHost: h\r\n";
+        assert_eq!(buf.find_header_end(0), None);
+    }
 }
 
 impl ByteSearch for [u8] {

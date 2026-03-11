@@ -68,7 +68,7 @@ pub mod response;
 pub(crate) mod scan;
 pub(crate) mod validate;
 
-pub use error::{BodyErrorKind, Error, ParseErrorKind, ReadError};
+pub use error::{BodyErrorKind, Error, ParseErrorKind, ReadError, ResponseErrorKind};
 
 // Static assertions: all public types are Send + Sync.
 const _: () = {
