@@ -427,7 +427,10 @@ mod tests {
             (StatusCode::LengthRequired, "411 Length Required"),
             (StatusCode::PayloadTooLarge, "413 Payload Too Large"),
             (StatusCode::UriTooLong, "414 URI Too Long"),
-            (StatusCode::UnsupportedMediaType, "415 Unsupported Media Type"),
+            (
+                StatusCode::UnsupportedMediaType,
+                "415 Unsupported Media Type",
+            ),
             (StatusCode::UnprocessableEntity, "422 Unprocessable Entity"),
             (StatusCode::TooManyRequests, "429 Too Many Requests"),
             (StatusCode::InternalServerError, "500 Internal Server Error"),

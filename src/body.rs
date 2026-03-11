@@ -333,8 +333,7 @@ pub fn stream_body(
             if remaining == 0 {
                 return Ok(len);
             }
-            let copied =
-                io::copy(&mut reader.take(remaining), writer).map_err(map_io_err)?;
+            let copied = io::copy(&mut reader.take(remaining), writer).map_err(map_io_err)?;
             if copied < remaining {
                 return Err(Error::from(BodyErrorKind::UnexpectedEof));
             }

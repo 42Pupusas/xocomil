@@ -1289,8 +1289,7 @@ mod tests {
         assert!(matches!(
             err,
             Error::Parse(
-                ParseErrorKind::MalformedRequestTarget
-                    | ParseErrorKind::UnsupportedHttpVersion,
+                ParseErrorKind::MalformedRequestTarget | ParseErrorKind::UnsupportedHttpVersion,
             )
         ));
     }
