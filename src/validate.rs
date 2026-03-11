@@ -48,6 +48,11 @@ pub trait HttpValidate {
     /// Returns `true` if the slice contains no control characters
     /// (0x00–0x1F, 0x7F). Used for request-target validation.
     ///
+    /// **Note:** Space (`0x20`) is allowed by this method. In the request
+    /// parser, the path is extracted by splitting on spaces first, so
+    /// spaces never appear in the path slice. If you call this method on
+    /// unsplit input, be aware that spaces will pass validation.
+    ///
     /// **Note:** High bytes (0x80–0xFF) are permitted per RFC 7230, which
     /// treats request-targets as opaque octets. Callers that interpret
     /// the path as UTF-8 or apply percent-decoding should perform their

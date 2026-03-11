@@ -173,8 +173,8 @@ fn bench_response_write_complex(c: &mut Criterion) {
         let mut buf = Vec::with_capacity(1024);
         b.iter(|| {
             buf.clear();
-            let mut resp = Response::<16>::new(StatusCode::Ok)
-                .header(ResponseHeader::ContentType, b"application/json")
+            let mut resp = Response::<16>::new(StatusCode::Ok);
+            resp.header(ResponseHeader::ContentType, b"application/json")
                 .unwrap()
                 .header(ResponseHeader::CacheControl, b"no-store")
                 .unwrap()
@@ -205,7 +205,7 @@ fn bench_response_write_complex(c: &mut Criterion) {
                     "X-Custom-6",
                     "X-Custom-7",
                 ];
-                resp = resp.header(NAMES[i], CUSTOM[i]).unwrap();
+                resp.header(NAMES[i], CUSTOM[i]).unwrap();
             }
             resp.write(black_box(&mut buf), black_box(b"{}")).unwrap();
         });

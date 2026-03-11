@@ -6,6 +6,18 @@
 //!
 //! Uses SSE2 on x86-64, NEON on aarch64, wasm SIMD on wasm32 (with
 //! `simd128`), and a scalar fallback for other architectures.
+//!
+//! # Obs-fold rejection
+//!
+//! RFC 7230 §3.2.4 defines obs-fold (`\r\n` followed by SP or HTAB) as a
+//! deprecated form of line folding in header values. This scanner
+//! intentionally **rejects** obs-fold — any `\r\n` within a header line
+//! terminates it, and if it is not immediately followed by another header
+//! name or the final `\r\n`, parsing fails with `MalformedHeader`.
+//!
+//! This is the correct security posture: obs-fold creates ambiguity
+//! between parsers that support it and those that don't, enabling
+//! request smuggling via header injection.
 
 use crate::ascii::HttpChar;
 use crate::error::ParseErrorKind;

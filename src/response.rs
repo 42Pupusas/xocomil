@@ -130,15 +130,18 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     /// Header names must consist of valid HTTP token characters (RFC 7230
     /// §3.2.6) and values must not contain NUL, CR, or LF bytes.
     ///
+    /// Returns `&mut Self` so headers can be chained or added in a loop
+    /// with error recovery (the builder is not consumed on failure).
+    ///
     /// # Errors
     ///
     /// Returns [`Error`] if the number of headers exceeds `MAX_HDRS`,
     /// or if the header name or value contains forbidden bytes.
     pub fn header(
-        mut self,
+        &mut self,
         name: impl HeaderName<'resp>,
         value: &'resp [u8],
-    ) -> Result<Self, Error> {
+    ) -> Result<&mut Self, Error> {
         if self.header_count >= MAX_HDRS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -222,7 +225,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     ///
     /// Returns `io::Error` if writing to the writer fails, or if a
     /// manually-set `Content-Length` does not match the body length.
-    pub fn write(self, writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    pub fn write(&self, writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
         // Validate Content-Length mismatch before writing anything. O(1) via stored index.
         if let Some(cl_idx) = self.content_length_idx {
             let expected = format_usize(body.len());
@@ -268,7 +271,7 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     ///
     /// Returns `io::Error` if writing or reading fails, or if
     /// `Content-Length` is absent or invalid.
-    pub fn write_streaming(self, writer: &mut impl Write, body: &mut impl Read) -> io::Result<()> {
+    pub fn write_streaming(&self, writer: &mut impl Write, body: &mut impl Read) -> io::Result<()> {
         // O(1) Content-Length lookup via stored index.
         let content_length = self.content_length_idx.ok_or_else(|| {
             io::Error::new(
@@ -325,15 +328,12 @@ mod tests {
 
     #[test]
     fn basic_200_response() {
-        let resp = render(
-            Response::new(StatusCode::Ok)
-                .header("Content-Type", b"text/plain")
-                .unwrap(),
-            b"hello",
-        );
-        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(resp.contains("Content-Type: text/plain\r\n"));
-        assert!(resp.contains("\r\n\r\nhello"));
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Type", b"text/plain").unwrap();
+        let rendered = render(resp, b"hello");
+        assert!(rendered.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(rendered.contains("Content-Type: text/plain\r\n"));
+        assert!(rendered.contains("\r\n\r\nhello"));
     }
 
     #[test]
@@ -361,36 +361,28 @@ mod tests {
 
     #[test]
     fn multiple_headers() {
-        let resp = render(
-            Response::new(StatusCode::Ok)
-                .header("Content-Type", b"text/html")
-                .unwrap()
-                .header("Cache-Control", b"no-cache")
-                .unwrap()
-                .header("X-Custom", b"value")
-                .unwrap(),
-            b"",
-        );
-        assert!(resp.contains("Content-Type: text/html\r\n"));
-        assert!(resp.contains("Cache-Control: no-cache\r\n"));
-        assert!(resp.contains("X-Custom: value\r\n"));
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Type", b"text/html").unwrap();
+        resp.header("Cache-Control", b"no-cache").unwrap();
+        resp.header("X-Custom", b"value").unwrap();
+        let rendered = render(resp, b"");
+        assert!(rendered.contains("Content-Type: text/html\r\n"));
+        assert!(rendered.contains("Cache-Control: no-cache\r\n"));
+        assert!(rendered.contains("X-Custom: value\r\n"));
     }
 
     #[test]
     fn typed_response_headers() {
-        let resp = render(
-            Response::new(StatusCode::Ok)
-                .header(ResponseHeader::ContentType, b"text/html")
-                .unwrap()
-                .header(ResponseHeader::CacheControl, b"no-store")
-                .unwrap()
-                .header(ResponseHeader::Connection, b"close")
-                .unwrap(),
-            b"",
-        );
-        assert!(resp.contains("Content-Type: text/html\r\n"));
-        assert!(resp.contains("Cache-Control: no-store\r\n"));
-        assert!(resp.contains("Connection: close\r\n"));
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header(ResponseHeader::ContentType, b"text/html")
+            .unwrap();
+        resp.header(ResponseHeader::CacheControl, b"no-store")
+            .unwrap();
+        resp.header(ResponseHeader::Connection, b"close").unwrap();
+        let rendered = render(resp, b"");
+        assert!(rendered.contains("Content-Type: text/html\r\n"));
+        assert!(rendered.contains("Cache-Control: no-store\r\n"));
+        assert!(rendered.contains("Connection: close\r\n"));
     }
 
     #[test]
@@ -445,11 +437,9 @@ mod tests {
     #[test]
     fn write_headers_only() {
         let mut out = Vec::new();
-        Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", b"text/plain")
-            .unwrap()
-            .write_headers_to(&mut out)
-            .unwrap();
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Type", b"text/plain").unwrap();
+        resp.write_headers_to(&mut out).unwrap();
         let headers = String::from_utf8(out).unwrap();
         assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(headers.contains("Content-Type: text/plain\r\n"));
@@ -459,11 +449,9 @@ mod tests {
     #[test]
     fn write_headers_then_manual_body() {
         let mut out = Vec::new();
-        Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", b"text/plain")
-            .unwrap()
-            .write_headers_to(&mut out)
-            .unwrap();
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Type", b"text/plain").unwrap();
+        resp.write_headers_to(&mut out).unwrap();
         out.extend_from_slice(b"manual body");
 
         let resp = String::from_utf8(out).unwrap();
@@ -480,17 +468,15 @@ mod tests {
         let mut reader = &body[..];
         let mut out = Vec::new();
 
-        Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", b"application/octet-stream")
-            .unwrap()
-            .header("Content-Length", b"16")
-            .unwrap()
-            .write_streaming(&mut out, &mut reader)
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Type", b"application/octet-stream")
             .unwrap();
+        resp.header("Content-Length", b"16").unwrap();
+        resp.write_streaming(&mut out, &mut reader).unwrap();
 
-        let resp = String::from_utf8(out).unwrap();
-        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(resp.ends_with("streamed content"));
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(rendered.ends_with("streamed content"));
     }
 
     #[test]
@@ -498,14 +484,12 @@ mod tests {
         let mut reader = std::io::empty();
         let mut out = Vec::new();
 
-        Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"0")
-            .unwrap()
-            .write_streaming(&mut out, &mut reader)
-            .unwrap();
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"0").unwrap();
+        resp.write_streaming(&mut out, &mut reader).unwrap();
 
-        let resp = String::from_utf8(out).unwrap();
-        assert!(resp.ends_with("\r\n\r\n"));
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.ends_with("\r\n\r\n"));
     }
 
     // -----------------------------------------------------------------------
@@ -515,13 +499,10 @@ mod tests {
     #[test]
     fn custom_small_response_capacity() {
         let mut out = Vec::new();
-        Response::<2>::new(StatusCode::Ok)
-            .header("A", b"1")
-            .unwrap()
-            .header("B", b"2")
-            .unwrap()
-            .write(&mut out, b"")
-            .unwrap();
+        let mut resp = Response::<2>::new(StatusCode::Ok);
+        resp.header("A", b"1").unwrap();
+        resp.header("B", b"2").unwrap();
+        resp.write(&mut out, b"").unwrap();
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("A: 1\r\n"));
         assert!(s.contains("B: 2\r\n"));
@@ -529,12 +510,10 @@ mod tests {
 
     #[test]
     fn exceeding_header_capacity_returns_error() {
-        let result = Response::<2>::new(StatusCode::Ok)
-            .header("A", b"1")
-            .unwrap()
-            .header("B", b"2")
-            .unwrap()
-            .header("C", b"3");
+        let mut resp = Response::<2>::new(StatusCode::Ok);
+        resp.header("A", b"1").unwrap();
+        resp.header("B", b"2").unwrap();
+        let result = resp.header("C", b"3");
         assert!(result.is_err());
     }
 
@@ -544,51 +523,62 @@ mod tests {
 
     #[test]
     fn rejects_value_with_crlf_injection() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("Content-Type", b"text/html\r\nX-Injected: evil");
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        let result = resp.header("Content-Type", b"text/html\r\nX-Injected: evil");
         assert!(result.is_err());
     }
 
     #[test]
     fn rejects_value_with_nul() {
-        let result = Response::<16>::new(StatusCode::Ok).header("X-Bad", b"val\x00ue");
-        assert!(result.is_err());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        assert!(resp.header("X-Bad", b"val\x00ue").is_err());
     }
 
     #[test]
     fn rejects_value_with_bare_cr() {
-        let result = Response::<16>::new(StatusCode::Ok).header("X-Bad", b"val\rue");
-        assert!(result.is_err());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        assert!(resp.header("X-Bad", b"val\rue").is_err());
     }
 
     #[test]
     fn rejects_value_with_bare_lf() {
-        let result = Response::<16>::new(StatusCode::Ok).header("X-Bad", b"val\nue");
-        assert!(result.is_err());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        assert!(resp.header("X-Bad", b"val\nue").is_err());
     }
 
     #[test]
     fn rejects_invalid_header_name() {
-        let result = Response::<16>::new(StatusCode::Ok).header("Bad Name", b"value");
-        assert!(result.is_err());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        assert!(resp.header("Bad Name", b"value").is_err());
     }
 
     #[test]
     fn rejects_header_name_with_crlf() {
-        let result = Response::<16>::new(StatusCode::Ok).header("Bad\r\nName", b"value");
-        assert!(result.is_err());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        assert!(resp.header("Bad\r\nName", b"value").is_err());
     }
 
     #[test]
     fn rejects_empty_header_name() {
-        let result = Response::<16>::new(StatusCode::Ok).header("", b"value");
-        assert!(result.is_err());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        assert!(resp.header("", b"value").is_err());
     }
 
     #[test]
     fn allows_valid_header_value_with_high_bytes() {
-        let result = Response::<16>::new(StatusCode::Ok).header("X-Custom", &[0x80, 0xFF, 0xFE]);
-        assert!(result.is_ok());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        assert!(resp.header("X-Custom", &[0x80, 0xFF, 0xFE]).is_ok());
+    }
+
+    #[test]
+    fn builder_recovers_from_error() {
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        // Invalid header fails but doesn't consume the builder
+        assert!(resp.header("Bad Name", b"value").is_err());
+        // Builder is still usable
+        resp.header("Good-Name", b"value").unwrap();
+        let rendered = render(resp, b"");
+        assert!(rendered.contains("Good-Name: value\r\n"));
     }
 
     // -----------------------------------------------------------------------
@@ -609,13 +599,10 @@ mod tests {
 
     #[test]
     fn manual_content_length_not_duplicated() {
-        let resp = render(
-            Response::new(StatusCode::Ok)
-                .header("Content-Length", b"5")
-                .unwrap(),
-            b"hello",
-        );
-        assert_eq!(resp.matches("Content-Length").count(), 1);
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"5").unwrap();
+        let rendered = render(resp, b"hello");
+        assert_eq!(rendered.matches("Content-Length").count(), 1);
     }
 
     // -----------------------------------------------------------------------
@@ -625,25 +612,21 @@ mod tests {
     #[test]
     fn rejects_content_length_mismatch() {
         let mut out = Vec::new();
-        let err = Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"999")
-            .unwrap()
-            .write(&mut out, b"hello")
-            .unwrap_err();
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"999").unwrap();
+        let err = resp.write(&mut out, b"hello").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn accepts_correct_manual_content_length() {
         let mut out = Vec::new();
-        Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"5")
-            .unwrap()
-            .write(&mut out, b"hello")
-            .unwrap();
-        let resp = String::from_utf8(out).unwrap();
-        assert!(resp.contains("Content-Length: 5\r\n"));
-        assert!(resp.ends_with("hello"));
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"5").unwrap();
+        resp.write(&mut out, b"hello").unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Content-Length: 5\r\n"));
+        assert!(rendered.ends_with("hello"));
     }
 
     // -----------------------------------------------------------------------
@@ -664,22 +647,20 @@ mod tests {
     fn streaming_accepts_content_length() {
         let mut reader = &b"body"[..];
         let mut out = Vec::new();
-        Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"4")
-            .unwrap()
-            .write_streaming(&mut out, &mut reader)
-            .unwrap();
-        let resp = String::from_utf8(out).unwrap();
-        assert!(resp.ends_with("body"));
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"4").unwrap();
+        resp.write_streaming(&mut out, &mut reader).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.ends_with("body"));
     }
 
     #[test]
     fn streaming_rejects_transfer_encoding_without_content_length() {
         let mut reader = &b"4\r\nbody\r\n0\r\n\r\n"[..];
         let mut out = Vec::new();
-        let err = Response::<16>::new(StatusCode::Ok)
-            .header("Transfer-Encoding", b"chunked")
-            .unwrap()
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Transfer-Encoding", b"chunked").unwrap();
+        let err = resp
             .write_streaming(&mut out, &mut reader)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -690,14 +671,12 @@ mod tests {
         // Reader has 10 bytes but Content-Length says 4
         let mut reader = &b"bodySECRET"[..];
         let mut out = Vec::new();
-        Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"4")
-            .unwrap()
-            .write_streaming(&mut out, &mut reader)
-            .unwrap();
-        let resp = String::from_utf8(out).unwrap();
-        assert!(resp.ends_with("body"));
-        assert!(!resp.contains("SECRET"));
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"4").unwrap();
+        resp.write_streaming(&mut out, &mut reader).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.ends_with("body"));
+        assert!(!rendered.contains("SECRET"));
     }
 
     #[test]
@@ -705,9 +684,9 @@ mod tests {
         // Reader has 2 bytes but Content-Length says 10
         let mut reader = &b"hi"[..];
         let mut out = Vec::new();
-        let err = Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"10")
-            .unwrap()
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"10").unwrap();
+        let err = resp
             .write_streaming(&mut out, &mut reader)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
@@ -717,9 +696,9 @@ mod tests {
     fn streaming_rejects_invalid_content_length() {
         let mut reader = &b"body"[..];
         let mut out = Vec::new();
-        let err = Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"not-a-number")
-            .unwrap()
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"not-a-number").unwrap();
+        let err = resp
             .write_streaming(&mut out, &mut reader)
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -731,19 +710,15 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_content_length_header() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"5")
-            .unwrap()
-            .header("Content-Length", b"10");
-        assert!(result.is_err());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"5").unwrap();
+        assert!(resp.header("Content-Length", b"10").is_err());
     }
 
     #[test]
     fn rejects_duplicate_content_length_case_insensitive() {
-        let result = Response::<16>::new(StatusCode::Ok)
-            .header("Content-Length", b"5")
-            .unwrap()
-            .header("content-length", b"5");
-        assert!(result.is_err());
+        let mut resp = Response::<16>::new(StatusCode::Ok);
+        resp.header("Content-Length", b"5").unwrap();
+        assert!(resp.header("content-length", b"5").is_err());
     }
 }
