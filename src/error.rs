@@ -129,9 +129,7 @@ impl fmt::Display for ResponseErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HeaderCapacityExceeded => f.write_str("response header capacity exceeded"),
-            Self::InvalidHeaderName => {
-                f.write_str("response header name contains invalid byte")
-            }
+            Self::InvalidHeaderName => f.write_str("response header name contains invalid byte"),
             Self::InvalidHeaderValue => {
                 f.write_str("response header value contains forbidden byte (NUL, CR, or LF)")
             }

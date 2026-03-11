@@ -458,6 +458,7 @@ fn parse_chunk_size(bytes: &[u8]) -> Result<u64, Error> {
 /// chunk size is not valid hex.
 /// Returns <code>[Error::Body]([BodyErrorKind::MalformedChunkedEncoding])</code>
 /// if the framing is invalid.
+#[inline]
 pub fn decode_chunked(data: &mut [u8]) -> Result<usize, Error> {
     let len = data.len();
     let mut read_pos = 0;

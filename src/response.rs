@@ -5,23 +5,48 @@ use crate::error::{Error, ResponseErrorKind};
 use crate::headers::{Header, HeaderName, StatusCode};
 use crate::validate::HttpValidate;
 
+/// Digit-pair lookup table: "00", "01", ..., "99" — halves the number
+/// of divisions compared to one-digit-at-a-time.
+#[allow(clippy::cast_possible_truncation)] // i < 100, digits always fit in u8
+const DIGITS_LUT: [u8; 200] = {
+    let mut t = [0u8; 200];
+    let mut i = 0u16;
+    while i < 100 {
+        t[i as usize * 2] = HttpChar::Zero as u8 + (i / 10) as u8;
+        t[i as usize * 2 + 1] = HttpChar::Zero as u8 + (i % 10) as u8;
+        i += 1;
+    }
+    t
+};
+
 /// Format a `usize` as decimal digits on the stack (no heap allocation).
+/// Uses a two-digits-at-a-time lookup table to halve the division count.
 /// Returns a `(buffer, start)` pair; the formatted bytes are `buffer[start..]`.
 #[inline]
-#[must_use]
 #[allow(clippy::cast_possible_truncation)]
-const fn format_usize(n: usize) -> FormattedUsize {
+fn format_usize(n: usize) -> FormattedUsize {
     let mut buf = [0u8; 20]; // usize::MAX is at most 20 digits
     let mut pos = buf.len();
     if n == 0 {
         pos -= 1;
-        buf[pos] = HttpChar::Zero as u8;
+        buf[pos] = HttpChar::Zero.as_u8();
     } else {
         let mut rem = n;
-        while rem > 0 {
+        while rem >= 100 {
+            let pair = (rem % 100) * 2;
+            rem /= 100;
+            pos -= 2;
+            buf[pos] = DIGITS_LUT[pair];
+            buf[pos + 1] = DIGITS_LUT[pair + 1];
+        }
+        if rem >= 10 {
+            let pair = rem * 2;
+            pos -= 2;
+            buf[pos] = DIGITS_LUT[pair];
+            buf[pos + 1] = DIGITS_LUT[pair + 1];
+        } else {
             pos -= 1;
-            buf[pos] = HttpChar::Zero as u8 + (rem % 10) as u8;
-            rem /= 10;
+            buf[pos] = HttpChar::Zero + rem as u8;
         }
     }
     FormattedUsize { buf, start: pos }
@@ -33,6 +58,7 @@ struct FormattedUsize {
 }
 
 impl FormattedUsize {
+    #[inline]
     fn as_bytes(&self) -> &[u8] {
         &self.buf[self.start..]
     }
@@ -155,7 +181,11 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
         }
         // Reject duplicate Content-Length headers — ambiguous framing that
         // downstream parsers may resolve inconsistently. O(1) via index.
-        if name_bytes.eq_ignore_ascii_case(b"Content-Length") {
+        let is_content_length = name.known_index().map_or_else(
+            || name_bytes.eq_ignore_ascii_case(b"Content-Length"),
+            |idx| idx == crate::headers::ResponseHeader::ContentLength as usize,
+        );
+        if is_content_length {
             if self.content_length_idx.is_some() {
                 return Err(ResponseErrorKind::DuplicateContentLength.into());
             }
@@ -515,7 +545,8 @@ mod tests {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         let err = resp
             .header("Content-Type", b"text/html\r\nX-Injected: evil")
-            .err().expect("expected error");
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::InvalidHeaderValue)
@@ -525,7 +556,10 @@ mod tests {
     #[test]
     fn rejects_value_with_nul() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        let err = resp.header("X-Bad", b"val\x00ue").err().expect("expected error");
+        let err = resp
+            .header("X-Bad", b"val\x00ue")
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::InvalidHeaderValue)
@@ -535,7 +569,10 @@ mod tests {
     #[test]
     fn rejects_value_with_bare_cr() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        let err = resp.header("X-Bad", b"val\rue").err().expect("expected error");
+        let err = resp
+            .header("X-Bad", b"val\rue")
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::InvalidHeaderValue)
@@ -545,7 +582,10 @@ mod tests {
     #[test]
     fn rejects_value_with_bare_lf() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        let err = resp.header("X-Bad", b"val\nue").err().expect("expected error");
+        let err = resp
+            .header("X-Bad", b"val\nue")
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::InvalidHeaderValue)
@@ -555,7 +595,10 @@ mod tests {
     #[test]
     fn rejects_invalid_header_name() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        let err = resp.header("Bad Name", b"value").err().expect("expected error");
+        let err = resp
+            .header("Bad Name", b"value")
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::InvalidHeaderName)
@@ -565,7 +608,10 @@ mod tests {
     #[test]
     fn rejects_header_name_with_crlf() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
-        let err = resp.header("Bad\r\nName", b"value").err().expect("expected error");
+        let err = resp
+            .header("Bad\r\nName", b"value")
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::InvalidHeaderName)
@@ -592,7 +638,10 @@ mod tests {
     fn builder_recovers_from_error() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         // Invalid header fails but doesn't consume the builder
-        let err = resp.header("Bad Name", b"value").err().expect("expected error");
+        let err = resp
+            .header("Bad Name", b"value")
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::InvalidHeaderName)
@@ -682,9 +731,7 @@ mod tests {
         let mut out = Vec::new();
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Transfer-Encoding", b"chunked").unwrap();
-        let err = resp
-            .write_streaming(&mut out, &mut reader)
-            .unwrap_err();
+        let err = resp.write_streaming(&mut out, &mut reader).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -708,9 +755,7 @@ mod tests {
         let mut out = Vec::new();
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Content-Length", b"10").unwrap();
-        let err = resp
-            .write_streaming(&mut out, &mut reader)
-            .unwrap_err();
+        let err = resp.write_streaming(&mut out, &mut reader).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
@@ -720,9 +765,7 @@ mod tests {
         let mut out = Vec::new();
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Content-Length", b"not-a-number").unwrap();
-        let err = resp
-            .write_streaming(&mut out, &mut reader)
-            .unwrap_err();
+        let err = resp.write_streaming(&mut out, &mut reader).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -734,7 +777,10 @@ mod tests {
     fn rejects_duplicate_content_length_header() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Content-Length", b"5").unwrap();
-        let err = resp.header("Content-Length", b"10").err().expect("expected error");
+        let err = resp
+            .header("Content-Length", b"10")
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::DuplicateContentLength)
@@ -745,7 +791,10 @@ mod tests {
     fn rejects_duplicate_content_length_case_insensitive() {
         let mut resp = Response::<16>::new(StatusCode::Ok);
         resp.header("Content-Length", b"5").unwrap();
-        let err = resp.header("content-length", b"5").err().expect("expected error");
+        let err = resp
+            .header("content-length", b"5")
+            .err()
+            .expect("expected error");
         assert!(matches!(
             err,
             Error::Response(ResponseErrorKind::DuplicateContentLength)

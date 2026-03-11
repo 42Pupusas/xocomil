@@ -89,6 +89,19 @@ impl From<HttpChar> for i8 {
 }
 
 // ---------------------------------------------------------------------------
+// Arithmetic — allows `HttpChar::Zero + digit` for decimal encoding
+// ---------------------------------------------------------------------------
+
+impl std::ops::Add<u8> for HttpChar {
+    type Output = u8;
+
+    #[inline]
+    fn add(self, rhs: u8) -> u8 {
+        self as u8 + rhs
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Symmetric PartialEq<u8> — allows `byte == HttpChar::CarriageReturn` and vice versa
 // ---------------------------------------------------------------------------
 
@@ -144,6 +157,13 @@ mod tests {
         assert_eq!(u, b' ');
         let i: i8 = HttpChar::Space.into();
         assert_eq!(i, b' ' as i8);
+    }
+
+    #[test]
+    fn add_u8_for_digit_encoding() {
+        assert_eq!(HttpChar::Zero + 0, b'0');
+        assert_eq!(HttpChar::Zero + 5, b'5');
+        assert_eq!(HttpChar::Zero + 9, b'9');
     }
 
     #[test]

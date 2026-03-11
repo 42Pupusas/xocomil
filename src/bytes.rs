@@ -168,9 +168,23 @@ mod sse2 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use std::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
+    use std::arch::aarch64::{
+        vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8,
+        vshrn_n_u16,
+    };
 
     use crate::ascii::HttpChar;
+
+    /// Extract a 16-bit bitmask from a NEON comparison result.
+    ///
+    /// Uses `vshrn_n_u16` to narrow each pair of bytes to a nibble,
+    /// producing an 8-byte value where each matching lane contributes
+    /// a `0x0F` nibble. The bit position `/ 4` gives the byte index.
+    #[inline]
+    unsafe fn neon_movemask(cmp: std::arch::aarch64::uint8x16_t) -> u64 {
+        let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(cmp), 4);
+        vget_lane_u64(vreinterpret_u64_u8(narrowed), 0)
+    }
 
     /// Safety: NEON is guaranteed on all aarch64 processors.
     /// SIMD loads stay within `buf[i..i+16]` where `i + 16 <= len`.
@@ -185,12 +199,9 @@ mod neon {
             while i + 16 <= len {
                 let chunk = vld1q_u8(buf.as_ptr().add(i));
                 let cmp = vceqq_u8(chunk, nv);
-                if vmaxvq_u8(cmp) != 0 {
-                    for j in i..i + 16 {
-                        if *buf.get_unchecked(j) == needle {
-                            return Some(j);
-                        }
-                    }
+                let bits = neon_movemask(cmp);
+                if bits != 0 {
+                    return Some(i + (bits.trailing_zeros() as usize) / 4);
                 }
                 i += 16;
             }
@@ -207,8 +218,8 @@ mod neon {
     }
 
     /// Safety: NEON is guaranteed. SIMD loads stay within `buf[i..i+16]`
-    /// where `i + 16 <= len`. `end = buf.len() - 1`, so `j + 1` is in
-    /// bounds when `j < end`. Scalar tail: `get_unchecked(i)` and
+    /// where `i + 16 <= len`. `end = buf.len() - 1`, so `pos + 1` is in
+    /// bounds when `pos < end`. Scalar tail: `get_unchecked(i)` and
     /// `get_unchecked(i+1)` where `i < end = len - 1`.
     #[inline]
     pub(super) fn find_crlf(buf: &[u8], start: usize, end: usize) -> Option<usize> {
@@ -220,16 +231,18 @@ mod neon {
             while i + 16 <= len {
                 let chunk = vld1q_u8(buf.as_ptr().add(i));
                 let cmp = vceqq_u8(chunk, cr);
-                if vmaxvq_u8(cmp) != 0 {
-                    for j in i..i + 16 {
-                        if j < end
-                            && *buf.get_unchecked(j) == HttpChar::CarriageReturn
-                            && *buf.get_unchecked(j + 1) == HttpChar::LineFeed
-                        {
-                            return Some(j);
-                        }
+                let mut bits = neon_movemask(cmp);
+
+                while bits != 0 {
+                    let bit_pos = bits.trailing_zeros() as usize;
+                    let pos = i + bit_pos / 4;
+                    if pos < end && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
+                        return Some(pos);
                     }
+                    // Clear this nibble (4 bits per lane).
+                    bits &= !(0xFu64 << (bit_pos & !3));
                 }
+
                 i += 16;
             }
 
@@ -247,8 +260,8 @@ mod neon {
     }
 
     /// Safety: NEON is guaranteed. SIMD loads stay within `buf[i..i+16]`
-    /// where `i + 16 <= len`. `end = buf.len() - 3`, so `j + 1..j + 3`
-    /// is in bounds when `j < end`. Scalar tail: `get_unchecked(i..i+3)`
+    /// where `i + 16 <= len`. `end = buf.len() - 3`, so `pos + 1..pos + 3`
+    /// is in bounds when `pos < end`. Scalar tail: `get_unchecked(i..i+3)`
     /// where `i < end = len - 3`.
     #[inline]
     pub(super) fn find_header_end(buf: &[u8], start: usize, end: usize) -> Option<usize> {
@@ -260,18 +273,21 @@ mod neon {
             while i + 16 <= len {
                 let chunk = vld1q_u8(buf.as_ptr().add(i));
                 let cmp = vceqq_u8(chunk, cr);
-                if vmaxvq_u8(cmp) != 0 {
-                    for j in i..i + 16 {
-                        if j < end
-                            && *buf.get_unchecked(j) == HttpChar::CarriageReturn
-                            && *buf.get_unchecked(j + 1) == HttpChar::LineFeed
-                            && *buf.get_unchecked(j + 2) == HttpChar::CarriageReturn
-                            && *buf.get_unchecked(j + 3) == HttpChar::LineFeed
-                        {
-                            return Some(j + 4);
-                        }
+                let mut bits = neon_movemask(cmp);
+
+                while bits != 0 {
+                    let bit_pos = bits.trailing_zeros() as usize;
+                    let pos = i + bit_pos / 4;
+                    if pos < end
+                        && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
+                        && *buf.get_unchecked(pos + 2) == HttpChar::CarriageReturn
+                        && *buf.get_unchecked(pos + 3) == HttpChar::LineFeed
+                    {
+                        return Some(pos + 4);
                     }
+                    bits &= !(0xFu64 << (bit_pos & !3));
                 }
+
                 i += 16;
             }
 
@@ -348,85 +364,27 @@ mod scalar {
 // ---------------------------------------------------------------------------
 
 /// Select the best implementation for the current target.
-macro_rules! dispatch_find_byte {
-    ($buf:expr, $needle:expr) => {{
+macro_rules! dispatch {
+    ($fn_name:ident $(, $arg:expr)* $(,)?) => {{
         #[cfg(target_arch = "x86_64")]
-        {
-            sse2::find_byte($buf, $needle)
-        }
+        { sse2::$fn_name($($arg),*) }
         #[cfg(target_arch = "aarch64")]
-        {
-            neon::find_byte($buf, $needle)
-        }
+        { neon::$fn_name($($arg),*) }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            wasm_simd::find_byte($buf, $needle)
-        }
+        { wasm_simd::$fn_name($($arg),*) }
         #[cfg(not(any(
             target_arch = "x86_64",
             target_arch = "aarch64",
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
-        {
-            scalar::find_byte($buf, $needle)
-        }
-    }};
-}
-
-macro_rules! dispatch_find_crlf {
-    ($buf:expr, $start:expr, $end:expr) => {{
-        #[cfg(target_arch = "x86_64")]
-        {
-            sse2::find_crlf($buf, $start, $end)
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            neon::find_crlf($buf, $start, $end)
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            wasm_simd::find_crlf($buf, $start, $end)
-        }
-        #[cfg(not(any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        )))]
-        {
-            scalar::find_crlf($buf, $start, $end)
-        }
-    }};
-}
-
-macro_rules! dispatch_find_header_end {
-    ($buf:expr, $start:expr, $end:expr) => {{
-        #[cfg(target_arch = "x86_64")]
-        {
-            sse2::find_header_end($buf, $start, $end)
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            neon::find_header_end($buf, $start, $end)
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            wasm_simd::find_header_end($buf, $start, $end)
-        }
-        #[cfg(not(any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            all(target_arch = "wasm32", target_feature = "simd128")
-        )))]
-        {
-            scalar::find_header_end($buf, $start, $end)
-        }
+        { scalar::$fn_name($($arg),*) }
     }};
 }
 
 impl ByteSearch for [u8] {
     #[inline]
     fn find_byte(&self, needle: u8) -> Option<usize> {
-        dispatch_find_byte!(self, needle)
+        dispatch!(find_byte, self, needle)
     }
 
     #[inline]
@@ -435,7 +393,7 @@ impl ByteSearch for [u8] {
         if len < 2 {
             return None;
         }
-        dispatch_find_crlf!(self, start, len - 1)
+        dispatch!(find_crlf, self, start, len - 1)
     }
 
     #[inline]
@@ -444,7 +402,7 @@ impl ByteSearch for [u8] {
         if len < 4 {
             return None;
         }
-        dispatch_find_header_end!(self, start, len - 3)
+        dispatch!(find_header_end, self, start, len - 3)
     }
 }
 
