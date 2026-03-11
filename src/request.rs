@@ -28,6 +28,8 @@ pub enum RequestError {
     MissingHostHeader,
     DuplicateHeader,
     ConflictingHeaders,
+    InvalidContentLength,
+    UnsupportedTransferEncoding,
 }
 
 impl fmt::Display for RequestError {
@@ -48,6 +50,10 @@ impl fmt::Display for RequestError {
             Self::DuplicateHeader => write!(f, "duplicate header not allowed"),
             Self::ConflictingHeaders => {
                 write!(f, "conflicting Transfer-Encoding and Content-Length")
+            }
+            Self::InvalidContentLength => write!(f, "invalid Content-Length value"),
+            Self::UnsupportedTransferEncoding => {
+                write!(f, "unsupported Transfer-Encoding (only chunked is supported)")
             }
         }
     }
@@ -530,17 +536,25 @@ pub struct ReadRequest<'buf, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
 impl<const MAX_HDRS: usize> ReadRequest<'_, MAX_HDRS> {
     /// Stream the request body from `reader` to `writer`.
     ///
+    /// Uses [`DEFAULT_MAX_BODY_SIZE`](crate::body::DEFAULT_MAX_BODY_SIZE)
+    /// (8 MiB) as the body size limit. Use [`stream_body_to_limited`](Self::stream_body_to_limited)
+    /// to specify a custom limit.
+    ///
     /// Writes any body bytes already in the header buffer (the prefetch),
     /// then continues reading from `reader` and writing decoded body data
     /// to `writer`. For chunked Transfer-Encoding, chunk framing is
     /// stripped on the fly — only decoded data reaches the writer.
+    ///
+    /// For best performance, wrap unbuffered readers (e.g. raw `TcpStream`)
+    /// in a [`BufReader`](std::io::BufReader) before calling this method.
     ///
     /// Returns the number of decoded body bytes written.
     ///
     /// # Errors
     ///
     /// Returns [`BodyError`](crate::body::BodyError) if the body is
-    /// malformed or the connection closes prematurely.
+    /// malformed, exceeds the default limit, or the connection closes
+    /// prematurely.
     ///
     /// # Examples
     ///
@@ -558,11 +572,55 @@ impl<const MAX_HDRS: usize> ReadRequest<'_, MAX_HDRS> {
     /// ```
     pub fn stream_body_to(
         &self,
-        reader: &mut impl Read,
+        reader: &mut impl io::BufRead,
         writer: &mut impl io::Write,
     ) -> Result<u64, crate::body::BodyError> {
-        crate::body::stream_body(reader, writer, self.prefetch, self.request.body_kind())
+        self.stream_body_to_limited(reader, writer, crate::body::DEFAULT_MAX_BODY_SIZE)
     }
+
+    /// Stream the request body with an explicit size limit.
+    ///
+    /// Like [`stream_body_to`](Self::stream_body_to) but with a
+    /// caller-specified maximum body size. Pass
+    /// [`UNLIMITED_BODY_SIZE`](crate::body::UNLIMITED_BODY_SIZE) to
+    /// disable the limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BodyError::BodyTooLarge`](crate::body::BodyError::BodyTooLarge)
+    /// if the body exceeds `max_body_size`.
+    pub fn stream_body_to_limited(
+        &self,
+        reader: &mut impl io::BufRead,
+        writer: &mut impl io::Write,
+        max_body_size: u64,
+    ) -> Result<u64, crate::body::BodyError> {
+        crate::body::stream_body(
+            reader,
+            writer,
+            self.prefetch,
+            self.request.body_kind(),
+            max_body_size,
+        )
+    }
+}
+
+/// Parse a Content-Length header value as a decimal u64.
+/// Returns `None` for empty, non-numeric, or overflowing values.
+#[inline]
+fn parse_content_length(value: &[u8]) -> Option<u64> {
+    if value.is_empty() {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &b in value {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(u64::from(d))?;
+    }
+    Some(n)
 }
 
 /// Parsed HTTP/1.1 request (headers only — body is NOT consumed).
@@ -681,27 +739,16 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         &self.headers[..self.header_count]
     }
 
-    /// Returns the Content-Length value if the header is present and valid.
+    /// Returns the Content-Length value if the header is present.
     ///
-    /// Parses the decimal value directly from the header bytes — no UTF-8
-    /// conversion or allocation. Returns `None` if the header is absent
-    /// or contains a non-numeric value.
+    /// The value is guaranteed valid (validated at parse time). Returns
+    /// `None` only when the header is absent.
     #[inline]
     #[must_use]
     pub fn content_length(&self) -> Option<u64> {
         let value = self.header(RequestHeader::ContentLength)?;
-        if value.is_empty() {
-            return None;
-        }
-        let mut n: u64 = 0;
-        for &b in value {
-            let d = b.wrapping_sub(b'0');
-            if d > 9 {
-                return None;
-            }
-            n = n.checked_mul(10)?.checked_add(u64::from(d))?;
-        }
-        Some(n)
+        // Safety: parse() validates this is a valid decimal at parse time.
+        parse_content_length(value)
     }
 
     /// Returns how the request body is framed.
@@ -905,6 +952,29 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         // Use the O(1) lookup table for conflict detection — no extra scans.
         let has_te = known[RequestHeader::TransferEncoding as usize] != u8::MAX;
         let has_cl = known[RequestHeader::ContentLength as usize] != u8::MAX;
+
+        // Validate Content-Length is a valid decimal number at parse time.
+        // An invalid value that a proxy might interpret differently is a
+        // request smuggling vector — reject it early rather than silently
+        // treating it as "no body".
+        if has_cl {
+            let cl_idx = known[RequestHeader::ContentLength as usize] as usize;
+            let cl_value = headers[cl_idx].value();
+            if parse_content_length(cl_value).is_none() {
+                return Err(RequestError::InvalidContentLength);
+            }
+        }
+
+        // Validate Transfer-Encoding is "chunked" (case-insensitive).
+        // RFC 7230 §3.3.3: if a TE we don't understand is received, we
+        // MUST respond with 501 and close. Silently treating an unknown
+        // TE as chunked would cause a desync with proxies.
+        if has_te {
+            let te_idx = known[RequestHeader::TransferEncoding as usize] as usize;
+            if !headers[te_idx].value().eq_ignore_ascii_case(b"chunked") {
+                return Err(RequestError::UnsupportedTransferEncoding);
+            }
+        }
 
         // RFC 7230 §3.3.3: reject requests with both Transfer-Encoding
         // and Content-Length, as this is a classic request smuggling vector.
@@ -1483,6 +1553,14 @@ mod tests {
             RequestError::ConflictingHeaders.to_string(),
             "conflicting Transfer-Encoding and Content-Length"
         );
+        assert_eq!(
+            RequestError::InvalidContentLength.to_string(),
+            "invalid Content-Length value"
+        );
+        assert_eq!(
+            RequestError::UnsupportedTransferEncoding.to_string(),
+            "unsupported Transfer-Encoding (only chunked is supported)"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1523,7 +1601,7 @@ mod tests {
 
     #[test]
     fn rejects_transfer_encoding_on_bodyless_methods() {
-        for method in [b"GET" as &[u8], b"HEAD", b"DELETE", b"OPTIONS"] {
+        for method in [b"GET" as &[u8], b"HEAD"] {
             let raw = [
                 method,
                 b" / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -1540,7 +1618,7 @@ mod tests {
 
     #[test]
     fn allows_transfer_encoding_on_body_methods() {
-        for method in [b"POST" as &[u8], b"PUT", b"PATCH"] {
+        for method in [b"POST" as &[u8], b"PUT", b"DELETE", b"PATCH", b"OPTIONS"] {
             let raw = [
                 method,
                 b" / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -1552,6 +1630,45 @@ mod tests {
                 Some(&b"chunked"[..])
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Security: Content-Length and Transfer-Encoding validation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn rejects_invalid_content_length() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::InvalidContentLength));
+    }
+
+    #[test]
+    fn rejects_negative_content_length() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::InvalidContentLength));
+    }
+
+    #[test]
+    fn rejects_empty_content_length() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: \r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::InvalidContentLength));
+    }
+
+    #[test]
+    fn rejects_unsupported_transfer_encoding() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n";
+        let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
+        assert!(matches!(err, RequestError::UnsupportedTransferEncoding));
+    }
+
+    #[test]
+    fn accepts_chunked_case_insensitive() {
+        let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: Chunked\r\n\r\n";
+        let req: Request = Request::parse(raw).unwrap();
+        assert_eq!(req.body_kind(), crate::body::BodyKind::Chunked);
     }
 
     // -----------------------------------------------------------------------

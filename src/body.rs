@@ -30,12 +30,13 @@
 //!
 //! let mut body = Vec::new();
 //! rr.stream_body_to(&mut &b""[..], &mut body).unwrap();
-//! // (In practice the reader would be the TcpStream, not &b""[..])
+//! // (In practice the reader would be a BufReader<TcpStream>)
 //! ```
 
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
+use crate::ascii::HttpChar;
 use crate::bytes::ByteSearch;
 
 // ---------------------------------------------------------------------------
@@ -187,98 +188,112 @@ impl<'buf> RequestBody<'buf> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PrefetchReader — chains prefetched bytes with a reader
-// ---------------------------------------------------------------------------
+/// Default maximum body size for streaming (8 MiB).
+pub const DEFAULT_MAX_BODY_SIZE: u64 = 8 * 1024 * 1024;
 
-/// A reader that first yields bytes already in the header buffer
-/// (the "prefetch" from the header read overshoot), then reads from
-/// the underlying reader. Zero-copy for the prefetched portion.
-struct PrefetchReader<'a, R> {
-    prefetch: &'a [u8],
-    pos: usize,
-    reader: &'a mut R,
-}
-
-impl<'a, R: Read> PrefetchReader<'a, R> {
-    const fn new(prefetch: &'a [u8], reader: &'a mut R) -> Self {
-        Self {
-            prefetch,
-            pos: 0,
-            reader,
-        }
-    }
-}
-
-impl<R: Read> Read for PrefetchReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.pos < self.prefetch.len() {
-            let avail = &self.prefetch[self.pos..];
-            let n = avail.len().min(buf.len());
-            buf[..n].copy_from_slice(&avail[..n]);
-            self.pos += n;
-            Ok(n)
-        } else {
-            self.reader.read(buf)
-        }
-    }
-}
+/// Pass as `max_body_size` to disable body size limits.
+pub const UNLIMITED_BODY_SIZE: u64 = u64::MAX;
 
 // ---------------------------------------------------------------------------
 // Streaming body to impl Write
 // ---------------------------------------------------------------------------
 
-/// Read a single byte from a reader, mapping EOF to [`BodyError::UnexpectedEof`].
+/// Map an I/O error to [`BodyError`], translating EOF appropriately.
 #[inline]
-fn read_byte(reader: &mut impl Read) -> Result<u8, BodyError> {
-    let mut buf = [0u8; 1];
-    reader.read_exact(&mut buf).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
-            BodyError::UnexpectedEof
-        } else {
-            BodyError::Io(e)
-        }
-    })?;
-    Ok(buf[0])
+fn map_io_err(e: io::Error) -> BodyError {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        BodyError::UnexpectedEof
+    } else {
+        BodyError::Io(e)
+    }
 }
 
-/// Read a chunk size line (`<hex>[;ext]\r\n`) from a reader.
-/// Returns the parsed chunk size.
-fn read_chunk_size_line(reader: &mut impl Read) -> Result<u64, BodyError> {
-    // Chunk size lines are tiny — a 64-byte stack buffer is generous.
-    let mut buf = [0u8; 64];
-    let mut pos = 0;
+/// Read a single byte via `fill_buf`/`consume` (no per-byte syscall).
+#[inline]
+fn read_byte(reader: &mut impl BufRead) -> Result<u8, BodyError> {
+    let buf = reader.fill_buf().map_err(map_io_err)?;
+    if buf.is_empty() {
+        return Err(BodyError::UnexpectedEof);
+    }
+    let b = buf[0];
+    reader.consume(1);
+    Ok(b)
+}
+
+/// Read a chunk size line (`<hex>[;ext]\r\n`) from a buffered reader.
+/// Uses `fill_buf`/`consume` to batch reads from the underlying source.
+fn read_chunk_size_line(reader: &mut impl BufRead) -> Result<u64, BodyError> {
+    // 512 bytes accommodates arbitrary chunk extensions (RFC 7230 §4.1.1).
+    let mut line = [0u8; 512];
+    let mut len = 0;
 
     loop {
-        if pos >= buf.len() {
+        let buf = reader.fill_buf().map_err(map_io_err)?;
+        if buf.is_empty() {
+            return Err(BodyError::UnexpectedEof);
+        }
+
+        // Scan the fill buffer for \n (end of chunk-size line).
+        if let Some(pos) = buf.iter().position(|&b| b == HttpChar::LineFeed) {
+            let take = pos + 1;
+            if len + take > line.len() {
+                return Err(BodyError::InvalidChunkSize);
+            }
+            line[len..len + take].copy_from_slice(&buf[..take]);
+            len += take;
+            reader.consume(take);
+
+            if len >= 2 && line[len - 2] == HttpChar::CarriageReturn {
+                return parse_chunk_size(&line[..len - 2]);
+            }
+            return Err(BodyError::MalformedChunkedEncoding);
+        }
+
+        // No \n yet — consume everything and continue.
+        let avail = buf.len();
+        if len + avail > line.len() {
             return Err(BodyError::InvalidChunkSize);
         }
-        buf[pos] = read_byte(reader)?;
-        pos += 1;
-        if pos >= 2 && buf[pos - 2] == b'\r' && buf[pos - 1] == b'\n' {
-            return parse_chunk_size(&buf[..pos - 2]);
-        }
+        line[len..len + avail].copy_from_slice(buf);
+        len += avail;
+        reader.consume(avail);
     }
 }
 
 /// Skip trailer headers after the final chunk, consuming through the
 /// terminating `\r\n`.
-fn skip_trailers(reader: &mut impl Read) -> Result<(), BodyError> {
-    let mut at_line_start = true;
+///
+/// Uses a proper state machine so that `\r` and `\n` arriving in
+/// separate reads are handled correctly.
+#[allow(clippy::match_same_arms)] // Each state transition is intentionally explicit.
+fn skip_trailers(reader: &mut impl BufRead) -> Result<(), BodyError> {
+    /// Parser state for consuming trailer headers byte-by-byte.
+    enum State {
+        /// At the start of a line — if we see `\r\n` here, trailers are done.
+        LineStart,
+        /// Saw `\r` at line start — expecting `\n` to finish trailers.
+        TerminalCr,
+        /// Inside a trailer line, consuming until `\r\n`.
+        InLine,
+        /// Saw `\r` inside a trailer line — expecting `\n` to end this line.
+        LineCr,
+    }
+
+    let mut state = State::LineStart;
     loop {
         let b = read_byte(reader)?;
-        if at_line_start && b == b'\r' {
-            let b2 = read_byte(reader)?;
-            if b2 == b'\n' {
-                return Ok(());
-            }
-            at_line_start = false;
-        } else if b == b'\n' {
-            // After \r\n from a trailer line — next is a new line start.
-            at_line_start = true;
-        } else {
-            at_line_start = false;
-        }
+        state = match (state, b) {
+            (State::LineStart, b'\r') => State::TerminalCr,
+            (State::TerminalCr, b'\n') => return Ok(()),
+            (State::TerminalCr, b'\r') => State::TerminalCr,
+            (State::TerminalCr, _) => State::InLine,
+            (State::LineStart, _) => State::InLine,
+            (State::InLine, b'\r') => State::LineCr,
+            (State::LineCr, b'\n') => State::LineStart,
+            (State::LineCr, b'\r') => State::LineCr,
+            (State::LineCr, _) => State::InLine,
+            (State::InLine, _) => State::InLine,
+        };
     }
 }
 
@@ -287,7 +302,11 @@ fn stream_content_length(
     source: &mut impl Read,
     writer: &mut impl Write,
     content_length: u64,
+    max_body_size: u64,
 ) -> Result<u64, BodyError> {
+    if content_length > max_body_size {
+        return Err(BodyError::BodyTooLarge);
+    }
     if content_length == 0 {
         return Ok(0);
     }
@@ -300,8 +319,9 @@ fn stream_content_length(
 
 /// Stream a chunked body from `source` to `writer`, decoding on the fly.
 fn stream_chunked(
-    source: &mut impl Read,
+    source: &mut impl BufRead,
     writer: &mut impl Write,
+    max_body_size: u64,
 ) -> Result<u64, BodyError> {
     let mut total = 0u64;
 
@@ -310,6 +330,10 @@ fn stream_chunked(
         if chunk_size == 0 {
             skip_trailers(source)?;
             break;
+        }
+
+        if total + chunk_size > max_body_size {
+            return Err(BodyError::BodyTooLarge);
         }
 
         let copied = io::copy(&mut source.take(chunk_size), writer)?;
@@ -321,7 +345,7 @@ fn stream_chunked(
         // Verify and consume trailing \r\n after chunk data.
         let cr = read_byte(source)?;
         let lf = read_byte(source)?;
-        if cr != b'\r' || lf != b'\n' {
+        if cr != HttpChar::CarriageReturn || lf != HttpChar::LineFeed {
             return Err(BodyError::MalformedChunkedEncoding);
         }
     }
@@ -336,27 +360,33 @@ fn stream_chunked(
 /// encoding, chunk framing is stripped on the fly — only decoded body
 /// data reaches the writer.
 ///
+/// For best performance, wrap unbuffered readers (e.g. raw `TcpStream`)
+/// in a `BufReader` — chunked decoding reads individual bytes for
+/// framing, which would otherwise cause a syscall per byte.
+///
 /// Returns the number of decoded body bytes written.
 ///
 /// # Errors
 ///
+/// Returns [`BodyError::BodyTooLarge`] if the body exceeds `max_body_size`.
 /// Returns [`BodyError::UnexpectedEof`] if the connection closes before the
 /// body is complete. Returns chunked decoding errors for malformed input.
 pub fn stream_body(
-    reader: &mut impl Read,
+    reader: &mut impl BufRead,
     writer: &mut impl Write,
     prefetch: &[u8],
     kind: BodyKind,
+    max_body_size: u64,
 ) -> Result<u64, BodyError> {
     match kind {
         BodyKind::None => Ok(0),
         BodyKind::ContentLength(len) => {
-            let mut source = PrefetchReader::new(prefetch, reader);
-            stream_content_length(&mut source, writer, len)
+            let mut source = io::Cursor::new(prefetch).chain(reader);
+            stream_content_length(&mut source, writer, len, max_body_size)
         }
         BodyKind::Chunked => {
-            let mut source = PrefetchReader::new(prefetch, reader);
-            stream_chunked(&mut source, writer)
+            let mut source = io::Cursor::new(prefetch).chain(reader);
+            stream_chunked(&mut source, writer, max_body_size)
         }
     }
 }
@@ -414,9 +444,8 @@ pub fn decode_chunked(data: &mut [u8]) -> Result<usize, BodyError> {
             .find_crlf(0)
             .ok_or(BodyError::MalformedChunkedEncoding)?;
 
-        let size =
-            usize::try_from(parse_chunk_size(&data[read_pos..read_pos + crlf])?)
-                .map_err(|_| BodyError::InvalidChunkSize)?;
+        let size = usize::try_from(parse_chunk_size(&data[read_pos..read_pos + crlf])?)
+            .map_err(|_| BodyError::InvalidChunkSize)?;
         read_pos += crlf + 2;
 
         if size == 0 {
@@ -565,7 +594,14 @@ mod tests {
     #[test]
     fn stream_none() {
         let mut out = Vec::new();
-        let n = stream_body(&mut &b""[..], &mut out, b"", BodyKind::None).unwrap();
+        let n = stream_body(
+            &mut &b""[..],
+            &mut out,
+            b"",
+            BodyKind::None,
+            UNLIMITED_BODY_SIZE,
+        )
+        .unwrap();
         assert_eq!(n, 0);
         assert!(out.is_empty());
     }
@@ -578,6 +614,7 @@ mod tests {
             &mut out,
             b"hello",
             BodyKind::ContentLength(5),
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 5);
@@ -592,6 +629,7 @@ mod tests {
             &mut out,
             b"",
             BodyKind::ContentLength(5),
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 5);
@@ -606,6 +644,7 @@ mod tests {
             &mut out,
             b"hello",
             BodyKind::ContentLength(11),
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 11);
@@ -620,6 +659,7 @@ mod tests {
             &mut out,
             b"",
             BodyKind::ContentLength(100),
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap_err();
         assert!(matches!(err, BodyError::UnexpectedEof));
@@ -633,6 +673,7 @@ mod tests {
             &mut out,
             b"",
             BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 5);
@@ -647,6 +688,7 @@ mod tests {
             &mut out,
             b"",
             BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 11);
@@ -661,6 +703,7 @@ mod tests {
             &mut out,
             b"5\r\nhe",
             BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 5);
@@ -675,6 +718,7 @@ mod tests {
             &mut out,
             b"",
             BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 0);
@@ -689,6 +733,7 @@ mod tests {
             &mut out,
             b"",
             BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 5);
@@ -703,6 +748,7 @@ mod tests {
             &mut out,
             b"",
             BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap();
         assert_eq!(n, 5);
@@ -717,6 +763,7 @@ mod tests {
             &mut out,
             b"",
             BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap_err();
         assert!(matches!(err, BodyError::UnexpectedEof));
@@ -730,50 +777,58 @@ mod tests {
             &mut out,
             b"",
             BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
         )
         .unwrap_err();
         assert!(matches!(err, BodyError::MalformedChunkedEncoding));
     }
 
-    // -- PrefetchReader -----------------------------------------------------
+    // -- Body size limits ---------------------------------------------------
 
     #[test]
-    fn prefetch_reader_only_prefetch() {
-        let mut inner = &b""[..];
-        let mut r = PrefetchReader::new(b"hello", &mut inner);
+    fn stream_content_length_too_large() {
         let mut out = Vec::new();
-        r.read_to_end(&mut out).unwrap();
-        assert_eq!(out, b"hello");
+        let err = stream_body(
+            &mut &b"hello"[..],
+            &mut out,
+            b"",
+            BodyKind::ContentLength(5),
+            4,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BodyError::BodyTooLarge));
     }
 
     #[test]
-    fn prefetch_reader_only_reader() {
-        let mut inner = &b"world"[..];
-        let mut r = PrefetchReader::new(b"", &mut inner);
+    fn stream_chunked_too_large() {
         let mut out = Vec::new();
-        r.read_to_end(&mut out).unwrap();
-        assert_eq!(out, b"world");
-    }
-
-    #[test]
-    fn prefetch_reader_both() {
-        let mut inner = &b" world"[..];
-        let mut r = PrefetchReader::new(b"hello", &mut inner);
-        let mut out = Vec::new();
-        r.read_to_end(&mut out).unwrap();
-        assert_eq!(out, b"hello world");
+        let err = stream_body(
+            &mut &b"5\r\nhello\r\n0\r\n\r\n"[..],
+            &mut out,
+            b"",
+            BodyKind::Chunked,
+            4,
+        )
+        .unwrap_err();
+        assert!(matches!(err, BodyError::BodyTooLarge));
     }
 
     // -- BodyError ----------------------------------------------------------
 
     #[test]
     fn error_display() {
-        assert_eq!(BodyError::BodyTooLarge.to_string(), "body exceeds buffer size");
+        assert_eq!(
+            BodyError::BodyTooLarge.to_string(),
+            "body exceeds buffer size"
+        );
         assert_eq!(
             BodyError::UnexpectedEof.to_string(),
             "connection closed before body complete"
         );
-        assert_eq!(BodyError::InvalidChunkSize.to_string(), "invalid chunk size");
+        assert_eq!(
+            BodyError::InvalidChunkSize.to_string(),
+            "invalid chunk size"
+        );
         assert_eq!(
             BodyError::MalformedChunkedEncoding.to_string(),
             "malformed chunked encoding"

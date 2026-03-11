@@ -176,12 +176,12 @@ impl Method {
 
     /// Returns `true` if the method can carry a request body.
     ///
-    /// GET, HEAD, DELETE, and OPTIONS typically have no body.
-    /// POST, PUT, and PATCH expect one.
+    /// Only GET and HEAD are truly bodyless — the remaining methods
+    /// (POST, PUT, PATCH, DELETE, OPTIONS) may carry a body per RFC 7231.
     #[inline]
     #[must_use]
     pub const fn can_have_body(self) -> bool {
-        matches!(self, Self::Post | Self::Put | Self::Patch)
+        !matches!(self, Self::Get | Self::Head)
     }
 
     /// Try to parse a method from raw bytes.
