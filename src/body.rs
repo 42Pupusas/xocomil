@@ -822,7 +822,10 @@ mod tests {
             UNLIMITED_BODY_SIZE,
         )
         .unwrap_err();
-        assert!(matches!(err, Error::Body(BodyErrorKind::MalformedChunkedEncoding)));
+        assert!(matches!(
+            err,
+            Error::Body(BodyErrorKind::MalformedChunkedEncoding)
+        ));
     }
 
     // -- Body size limits ---------------------------------------------------

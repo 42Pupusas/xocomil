@@ -54,7 +54,10 @@ impl fmt::Display for RequestError {
             }
             Self::InvalidContentLength => write!(f, "invalid Content-Length value"),
             Self::UnsupportedTransferEncoding => {
-                write!(f, "unsupported Transfer-Encoding (only chunked is supported)")
+                write!(
+                    f,
+                    "unsupported Transfer-Encoding (only chunked is supported)"
+                )
             }
         }
     }
@@ -105,9 +108,7 @@ impl From<RequestError> for Error {
             RequestError::MissingHostHeader => Self::Parse(ParseErrorKind::MissingHostHeader),
             RequestError::DuplicateHeader => Self::Parse(ParseErrorKind::DuplicateHeader),
             RequestError::ConflictingHeaders => Self::Parse(ParseErrorKind::ConflictingHeaders),
-            RequestError::InvalidContentLength => {
-                Self::Parse(ParseErrorKind::InvalidContentLength)
-            }
+            RequestError::InvalidContentLength => Self::Parse(ParseErrorKind::InvalidContentLength),
             RequestError::UnsupportedTransferEncoding => {
                 Self::Parse(ParseErrorKind::UnsupportedTransferEncoding)
             }
@@ -263,9 +264,7 @@ macro_rules! impl_bitmask_scan_header_line {
                                 return Err(RequestError::MalformedHeader);
                             }
 
-                            if pos + 1 < len
-                                && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
-                            {
+                            if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
                                 return Ok(HeaderLineSpan {
                                     colon: colon_pos.unwrap_unchecked(),
                                     line_end: pos,
@@ -408,9 +407,7 @@ mod scan_neon {
                     while j < chunk_end {
                         let b = *buf.get_unchecked(j);
                         if b == HttpChar::CarriageReturn {
-                            if j + 1 < len
-                                && *buf.get_unchecked(j + 1) == HttpChar::LineFeed
-                            {
+                            if j + 1 < len && *buf.get_unchecked(j + 1) == HttpChar::LineFeed {
                                 return Ok(HeaderLineSpan {
                                     colon: colon_pos.unwrap_unchecked(),
                                     line_end: j,
@@ -434,9 +431,7 @@ mod scan_neon {
                     for j in i..i + 16 {
                         let b = *buf.get_unchecked(j);
                         if b == HttpChar::CarriageReturn {
-                            if j + 1 < len
-                                && *buf.get_unchecked(j + 1) == HttpChar::LineFeed
-                            {
+                            if j + 1 < len && *buf.get_unchecked(j + 1) == HttpChar::LineFeed {
                                 return Ok(HeaderLineSpan {
                                     colon: colon_pos.unwrap_unchecked(),
                                     line_end: j,
@@ -1278,7 +1273,10 @@ mod tests {
         for method in [b"CONNECT" as &[u8], b"TRACE", b"FOOBAR"] {
             let raw = [method, b" /path HTTP/1.1\r\nHost: localhost\r\n\r\n"].concat();
             let err = Request::<DEFAULT_MAX_HEADERS>::parse(&raw).unwrap_err();
-            assert!(matches!(err, Error::Parse(ParseErrorKind::UnsupportedMethod)));
+            assert!(matches!(
+                err,
+                Error::Parse(ParseErrorKind::UnsupportedMethod)
+            ));
         }
     }
 
@@ -1324,27 +1322,39 @@ mod tests {
     #[test]
     fn request_line_no_spaces() {
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(b"GARBAGE\r\n\r\n").unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestLine)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::MalformedRequestLine)
+        ));
     }
 
     #[test]
     fn request_line_one_space_only() {
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(b"GET /path\r\n\r\n").unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestLine)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::MalformedRequestLine)
+        ));
     }
 
     #[test]
     fn rejects_invalid_http_version() {
         let raw = b"GET / HTTP/2.0\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::UnsupportedHttpVersion)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::UnsupportedHttpVersion)
+        ));
     }
 
     #[test]
     fn rejects_non_http_protocol() {
         let raw = b"GET / SMTP/1.0\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::UnsupportedHttpVersion)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::UnsupportedHttpVersion)
+        ));
     }
 
     #[test]
@@ -1368,21 +1378,30 @@ mod tests {
     fn rejects_path_with_null_byte() {
         let raw = b"GET /file.txt\x00.jpg HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestTarget)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::MalformedRequestTarget)
+        ));
     }
 
     #[test]
     fn rejects_path_with_control_chars() {
         let raw = b"GET /bad\x01path HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestTarget)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::MalformedRequestTarget)
+        ));
     }
 
     #[test]
     fn rejects_incomplete_headers() {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::IncompleteHeaders)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::IncompleteHeaders)
+        ));
     }
 
     // -----------------------------------------------------------------------
@@ -1508,7 +1527,10 @@ mod tests {
         let mut cursor = std::io::Cursor::new(b"" as &[u8]);
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
         let err = Request::<DEFAULT_MAX_HEADERS>::read(&mut cursor, &mut buf).unwrap_err();
-        assert!(matches!(err.error, Error::Parse(ParseErrorKind::ConnectionClosed)));
+        assert!(matches!(
+            err.error,
+            Error::Parse(ParseErrorKind::ConnectionClosed)
+        ));
         assert_eq!(err.bytes_read, 0);
     }
 
@@ -1518,7 +1540,10 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&data[..]);
         let mut buf = [0u8; 32];
         let err = Request::<DEFAULT_MAX_HEADERS>::read(&mut cursor, &mut buf).unwrap_err();
-        assert!(matches!(err.error, Error::Parse(ParseErrorKind::HeadersTooLarge)));
+        assert!(matches!(
+            err.error,
+            Error::Parse(ParseErrorKind::HeadersTooLarge)
+        ));
         assert_eq!(err.bytes_read, 32);
     }
 
@@ -1536,10 +1561,7 @@ mod tests {
             ParseErrorKind::ConnectionClosed.to_string(),
             "connection closed before headers complete"
         );
-        assert_eq!(
-            ParseErrorKind::NoRequestLine.to_string(),
-            "no request line"
-        );
+        assert_eq!(ParseErrorKind::NoRequestLine.to_string(), "no request line");
         assert_eq!(
             ParseErrorKind::IncompleteHeaders.to_string(),
             "headers not terminated by \\r\\n\\r\\n"
@@ -1598,7 +1620,10 @@ mod tests {
     fn http11_requires_host_header() {
         let raw = b"GET / HTTP/1.1\r\nAccept: text/html\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::MissingHostHeader)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::MissingHostHeader)
+        ));
     }
 
     #[test]
@@ -1616,7 +1641,10 @@ mod tests {
     fn rejects_transfer_encoding_with_content_length() {
         let raw = b"GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 10\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::ConflictingHeaders)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::ConflictingHeaders)
+        ));
     }
 
     #[test]
@@ -1667,28 +1695,40 @@ mod tests {
     fn rejects_invalid_content_length() {
         let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::InvalidContentLength)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::InvalidContentLength)
+        ));
     }
 
     #[test]
     fn rejects_negative_content_length() {
         let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::InvalidContentLength)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::InvalidContentLength)
+        ));
     }
 
     #[test]
     fn rejects_empty_content_length() {
         let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: \r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::InvalidContentLength)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::InvalidContentLength)
+        ));
     }
 
     #[test]
     fn rejects_unsupported_transfer_encoding() {
         let raw = b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::UnsupportedTransferEncoding)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::UnsupportedTransferEncoding)
+        ));
     }
 
     #[test]
@@ -1706,7 +1746,10 @@ mod tests {
     fn rejects_double_space_in_request_line() {
         let raw = b"GET  /path HTTP/1.1\r\nHost: localhost\r\n\r\n";
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
-        assert!(matches!(err, Error::Parse(ParseErrorKind::MalformedRequestTarget)));
+        assert!(matches!(
+            err,
+            Error::Parse(ParseErrorKind::MalformedRequestTarget)
+        ));
     }
 
     #[test]

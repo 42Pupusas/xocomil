@@ -75,9 +75,7 @@ macro_rules! impl_bitmask_byte_search {
                     while mask != 0 {
                         let bit = mask.trailing_zeros() as usize;
                         let pos = i + bit;
-                        if pos < end
-                            && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
-                        {
+                        if pos < end && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
                             return Some(pos);
                         }
                         mask &= mask - 1;
@@ -102,11 +100,7 @@ macro_rules! impl_bitmask_byte_search {
         /// Safety: `end = buf.len() - 3`, so `pos + 1..pos + 3` is always
         /// in bounds when `pos < end`.
         #[inline]
-        pub(super) fn find_header_end(
-            buf: &[u8],
-            start: usize,
-            end: usize,
-        ) -> Option<usize> {
+        pub(super) fn find_header_end(buf: &[u8], start: usize, end: usize) -> Option<usize> {
             let len = buf.len();
             unsafe {
                 let cr = simd_splat!(HttpChar::CarriageReturn.as_u8());

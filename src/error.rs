@@ -56,35 +56,21 @@ impl fmt::Display for ParseErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::HeadersTooLarge => f.write_str("headers too large"),
-            Self::ConnectionClosed => {
-                f.write_str("connection closed before headers complete")
-            }
+            Self::ConnectionClosed => f.write_str("connection closed before headers complete"),
             Self::NoRequestLine => f.write_str("no request line"),
-            Self::IncompleteHeaders => {
-                f.write_str("headers not terminated by \\r\\n\\r\\n")
-            }
+            Self::IncompleteHeaders => f.write_str("headers not terminated by \\r\\n\\r\\n"),
             Self::MalformedRequestLine => f.write_str("malformed request line"),
-            Self::MalformedRequestTarget => {
-                f.write_str("request target contains invalid byte")
-            }
+            Self::MalformedRequestTarget => f.write_str("request target contains invalid byte"),
             Self::MalformedHeader => f.write_str("malformed header line"),
             Self::UnsupportedMethod => f.write_str("unsupported method"),
-            Self::UnsupportedHttpVersion => {
-                f.write_str("unsupported HTTP version")
-            }
+            Self::UnsupportedHttpVersion => f.write_str("unsupported HTTP version"),
             Self::TooManyHeaders => f.write_str("too many headers"),
-            Self::MissingHostHeader => {
-                f.write_str("missing required Host header")
-            }
-            Self::DuplicateHeader => {
-                f.write_str("duplicate header not allowed")
-            }
+            Self::MissingHostHeader => f.write_str("missing required Host header"),
+            Self::DuplicateHeader => f.write_str("duplicate header not allowed"),
             Self::ConflictingHeaders => {
                 f.write_str("conflicting Transfer-Encoding and Content-Length")
             }
-            Self::InvalidContentLength => {
-                f.write_str("invalid Content-Length value")
-            }
+            Self::InvalidContentLength => f.write_str("invalid Content-Length value"),
             Self::UnsupportedTransferEncoding => {
                 f.write_str("unsupported Transfer-Encoding (only chunked is supported)")
             }
@@ -114,13 +100,9 @@ impl fmt::Display for BodyErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BodyTooLarge => f.write_str("body exceeds buffer size"),
-            Self::UnexpectedEof => {
-                f.write_str("connection closed before body complete")
-            }
+            Self::UnexpectedEof => f.write_str("connection closed before body complete"),
             Self::InvalidChunkSize => f.write_str("invalid chunk size"),
-            Self::MalformedChunkedEncoding => {
-                f.write_str("malformed chunked encoding")
-            }
+            Self::MalformedChunkedEncoding => f.write_str("malformed chunked encoding"),
         }
     }
 }
