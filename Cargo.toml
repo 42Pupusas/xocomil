@@ -2,6 +2,22 @@
 name = "xocomil"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "A lightweight, zero-allocation HTTP/1.1 request parser and response writer"
+license = "MIT"
+repository = "https://github.com/42Pupusas/xocomil"
+documentation = "https://docs.rs/xocomil"
+readme = "README.md"
+keywords = ["http", "parser", "zero-copy", "no-alloc", "http1"]
+categories = ["network-programming", "parser-implementations", "web-programming"]
+exclude = [
+    "fuzz/",
+    "benches/",
+    "profile.json*",
+    "perf.data*",
+    "*.profraw",
+    ".claude/",
+]
 
 [lints.clippy]
 pedantic = "warn"

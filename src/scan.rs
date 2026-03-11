@@ -351,7 +351,10 @@ mod neon {
                     // vmaxvq_u8 detected a match, so we must have found it
                     // and returned/errored above. If we reach here, there is
                     // a disagreement between NEON and scalar — a logic bug.
-                    debug_assert!(false, "NEON vmaxvq_u8 detected CR/LF/NUL but scalar scan did not find it at offset {i}");
+                    debug_assert!(
+                        false,
+                        "NEON vmaxvq_u8 detected CR/LF/NUL but scalar scan did not find it at offset {i}"
+                    );
                     return scan_header_line_scalar(buf, i, colon_pos);
                 }
 
