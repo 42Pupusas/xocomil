@@ -1,0 +1,45 @@
+[package]
+name = "xocomil-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+xocomil = { path = ".." }
+
+# Prevent this from interfering with workspaces
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "request_parse"
+path = "fuzz_targets/request_parse.rs"
+doc = false
+
+[[bin]]
+name = "chunked_decode"
+path = "fuzz_targets/chunked_decode.rs"
+doc = false
+
+[[bin]]
+name = "body_parse"
+path = "fuzz_targets/body_parse.rs"
+doc = false
+
+[[bin]]
+name = "response_write"
+path = "fuzz_targets/response_write.rs"
+doc = false
+
+[[bin]]
+name = "request_parse_arb"
+path = "fuzz_targets/request_parse_arb.rs"
+doc = false

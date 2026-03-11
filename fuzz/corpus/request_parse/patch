@@ -1,0 +1,5 @@
+PATCH /res HTTP/1.1
+Host: localhost
+Content-Length: 3
+
+abc
