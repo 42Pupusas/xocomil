@@ -3,6 +3,8 @@
 //! Provides type-safe header enums ([`RequestHeader`], [`ResponseHeader`])
 //! and the generic [`HeaderName`] trait that unifies enum and `&str` lookups.
 
+use std::fmt;
+
 /// Trait for types that can be used as an HTTP header name.
 ///
 /// Implemented for [`RequestHeader`], [`ResponseHeader`], and `&str`,
@@ -210,6 +212,12 @@ impl Method {
     }
 }
 
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // HttpVersion
 // ---------------------------------------------------------------------------
@@ -244,6 +252,12 @@ impl HttpVersion {
             b"HTTP/1.1" => Some(Self::Http11),
             _ => None,
         }
+    }
+}
+
+impl fmt::Display for HttpVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -285,165 +299,333 @@ impl RequestHeader {
     // Compile-time check: if you add a variant, update COUNT.
     const _ASSERT_COUNT: () = assert!(Self::UpgradeInsecureRequests as usize + 1 == Self::COUNT);
 
-    /// Branchless case-insensitive comparison using the OR-0x20 trick.
-    /// Only valid for ASCII header names (enforced by tchar validation).
-    /// The `expected` slice must already be lowercase.
+    /// Case-fold a `u32` (4 ASCII bytes) by OR-ing with 0x20 on each lane.
     #[inline]
-    const fn eq_ci(input: &[u8], expected: &[u8]) -> bool {
-        let mut i = 0;
-        while i < expected.len() {
-            if (input[i] | 0x20) != expected[i] {
-                return false;
-            }
-            i += 1;
-        }
-        true
+    const fn fold32(v: u32) -> u32 {
+        v | 0x2020_2020
+    }
+
+    /// Case-fold a `u64` (8 ASCII bytes) by OR-ing with 0x20 on each lane.
+    #[inline]
+    const fn fold64(v: u64) -> u64 {
+        v | 0x2020_2020_2020_2020
+    }
+
+    /// Load 4 bytes at `offset` as a native-endian `u32`.
+    #[inline]
+    const fn load32(bytes: &[u8], off: usize) -> u32 {
+        (bytes[off] as u32)
+            | (bytes[off + 1] as u32) << 8
+            | (bytes[off + 2] as u32) << 16
+            | (bytes[off + 3] as u32) << 24
+    }
+
+    /// Load 8 bytes at `offset` as a native-endian `u64`.
+    #[inline]
+    const fn load64(bytes: &[u8], off: usize) -> u64 {
+        (bytes[off] as u64)
+            | (bytes[off + 1] as u64) << 8
+            | (bytes[off + 2] as u64) << 16
+            | (bytes[off + 3] as u64) << 24
+            | (bytes[off + 4] as u64) << 32
+            | (bytes[off + 5] as u64) << 40
+            | (bytes[off + 6] as u64) << 48
+            | (bytes[off + 7] as u64) << 56
+    }
+
+    /// Compile-time LE `u32` from 4 ASCII bytes (must be lowercase).
+    #[inline]
+    const fn const32(b: &[u8]) -> u32 {
+        (b[0] as u32) | (b[1] as u32) << 8 | (b[2] as u32) << 16 | (b[3] as u32) << 24
+    }
+
+    /// Compile-time LE `u64` from 8 ASCII bytes (must be lowercase).
+    #[inline]
+    const fn const64(b: &[u8]) -> u64 {
+        (b[0] as u64)
+            | (b[1] as u64) << 8
+            | (b[2] as u64) << 16
+            | (b[3] as u64) << 24
+            | (b[4] as u64) << 32
+            | (b[5] as u64) << 40
+            | (b[6] as u64) << 48
+            | (b[7] as u64) << 56
+    }
+
+    /// Case-insensitive 4-byte match.
+    #[inline]
+    const fn eq4(input: &[u8], off: usize, expected: &[u8]) -> bool {
+        Self::fold32(Self::load32(input, off)) == Self::const32(expected)
+    }
+
+    /// Case-insensitive 6-byte match (u32 + u16 tail).
+    #[inline]
+    const fn eq6(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq4(
+            input,
+            0,
+            &[expected[0], expected[1], expected[2], expected[3]],
+        ) && (input[4] | 0x20) == expected[4]
+            && (input[5] | 0x20) == expected[5]
+    }
+
+    /// Case-insensitive 7-byte match (u32 + 3 tail bytes).
+    #[inline]
+    const fn eq7(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq4(
+            input,
+            0,
+            &[expected[0], expected[1], expected[2], expected[3]],
+        ) && (input[4] | 0x20) == expected[4]
+            && (input[5] | 0x20) == expected[5]
+            && (input[6] | 0x20) == expected[6]
+    }
+
+    /// Case-insensitive 8-byte match.
+    #[inline]
+    const fn eq8(input: &[u8], off: usize, expected: &[u8]) -> bool {
+        Self::fold64(Self::load64(input, off)) == Self::const64(expected)
+    }
+
+    /// Case-insensitive 10-byte match (u64 + u16 tail).
+    #[inline]
+    const fn eq10(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq8(
+            input,
+            0,
+            &[
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+                expected[4],
+                expected[5],
+                expected[6],
+                expected[7],
+            ],
+        ) && (input[8] | 0x20) == expected[8]
+            && (input[9] | 0x20) == expected[9]
+    }
+
+    /// Case-insensitive 12-byte match (u64 + u32).
+    #[inline]
+    const fn eq12(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq8(
+            input,
+            0,
+            &[
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+                expected[4],
+                expected[5],
+                expected[6],
+                expected[7],
+            ],
+        ) && Self::eq4(
+            input,
+            8,
+            &[expected[8], expected[9], expected[10], expected[11]],
+        )
+    }
+
+    /// Case-insensitive 13-byte match (u64 + u32 + 1 tail).
+    #[inline]
+    const fn eq13(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq12(input, expected) && (input[12] | 0x20) == expected[12]
+    }
+
+    /// Case-insensitive 14-byte match (u64 + u32 + 2 tail).
+    #[inline]
+    const fn eq14(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq12(input, expected)
+            && (input[12] | 0x20) == expected[12]
+            && (input[13] | 0x20) == expected[13]
+    }
+
+    /// Case-insensitive 15-byte match (u64 + u64 overlapping at byte 7).
+    #[inline]
+    const fn eq15(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq8(
+            input,
+            0,
+            &[
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+                expected[4],
+                expected[5],
+                expected[6],
+                expected[7],
+            ],
+        ) && Self::eq8(
+            input,
+            7,
+            &[
+                expected[7],
+                expected[8],
+                expected[9],
+                expected[10],
+                expected[11],
+                expected[12],
+                expected[13],
+                expected[14],
+            ],
+        )
+    }
+
+    /// Case-insensitive 17-byte match (u64 + u64 + 1 tail).
+    #[inline]
+    const fn eq17(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq8(
+            input,
+            0,
+            &[
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+                expected[4],
+                expected[5],
+                expected[6],
+                expected[7],
+            ],
+        ) && Self::eq8(
+            input,
+            8,
+            &[
+                expected[8],
+                expected[9],
+                expected[10],
+                expected[11],
+                expected[12],
+                expected[13],
+                expected[14],
+                expected[15],
+            ],
+        ) && (input[16] | 0x20) == expected[16]
+    }
+
+    /// Case-insensitive 25-byte match (u64 + u64 + u64 + 1 tail).
+    #[inline]
+    const fn eq25(input: &[u8], expected: &[u8]) -> bool {
+        Self::eq8(
+            input,
+            0,
+            &[
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+                expected[4],
+                expected[5],
+                expected[6],
+                expected[7],
+            ],
+        ) && Self::eq8(
+            input,
+            8,
+            &[
+                expected[8],
+                expected[9],
+                expected[10],
+                expected[11],
+                expected[12],
+                expected[13],
+                expected[14],
+                expected[15],
+            ],
+        ) && Self::eq8(
+            input,
+            16,
+            &[
+                expected[16],
+                expected[17],
+                expected[18],
+                expected[19],
+                expected[20],
+                expected[21],
+                expected[22],
+                expected[23],
+            ],
+        ) && (input[24] | 0x20) == expected[24]
     }
 
     /// Try to match raw header-name bytes (case-insensitive) to a known
     /// variant. Used during parsing to populate the O(1) lookup table.
     ///
     /// Uses length + first-byte dispatch to avoid full comparisons for
-    /// non-matching headers, and branchless OR-0x20 for the final check.
+    /// non-matching headers, and word-sized OR-0x20 for the final check.
     #[inline]
     pub(crate) const fn from_bytes_ignore_case(bytes: &[u8]) -> Option<Self> {
         match bytes.len() {
-            4..=10 => Self::match_short(bytes),
-            12..=25 => Self::match_long(bytes),
-            _ => None,
-        }
-    }
-
-    /// Match headers with name length 4–10.
-    #[inline]
-    const fn match_short(bytes: &[u8]) -> Option<Self> {
-        match bytes.len() {
             4 => {
-                if Self::eq_ci(bytes, b"host") {
+                if Self::eq4(bytes, 0, b"host") {
                     return Some(Self::Host);
                 }
+                None
             }
             6 => match bytes[0] | 0x20 {
-                b'a' => {
-                    if Self::eq_ci(bytes, b"accept") {
-                        return Some(Self::Accept);
-                    }
-                }
-                b'c' => {
-                    if Self::eq_ci(bytes, b"cookie") {
-                        return Some(Self::Cookie);
-                    }
-                }
-                b'o' => {
-                    if Self::eq_ci(bytes, b"origin") {
-                        return Some(Self::Origin);
-                    }
-                }
-                _ => {}
+                b'a' if Self::eq6(bytes, b"accept") => Some(Self::Accept),
+                b'c' if Self::eq6(bytes, b"cookie") => Some(Self::Cookie),
+                b'o' if Self::eq6(bytes, b"origin") => Some(Self::Origin),
+                _ => None,
             },
             7 => match bytes[0] | 0x20 {
-                b'r' => {
-                    if Self::eq_ci(bytes, b"referer") {
-                        return Some(Self::Referer);
-                    }
-                }
-                b'u' => {
-                    if Self::eq_ci(bytes, b"upgrade") {
-                        return Some(Self::Upgrade);
-                    }
-                }
-                _ => {}
+                b'r' if Self::eq7(bytes, b"referer") => Some(Self::Referer),
+                b'u' if Self::eq7(bytes, b"upgrade") => Some(Self::Upgrade),
+                _ => None,
             },
             10 => match bytes[0] | 0x20 {
-                b'c' => {
-                    if Self::eq_ci(bytes, b"connection") {
-                        return Some(Self::Connection);
-                    }
-                }
-                b'u' => {
-                    if Self::eq_ci(bytes, b"user-agent") {
-                        return Some(Self::UserAgent);
-                    }
-                }
-                _ => {}
+                b'c' if Self::eq10(bytes, b"connection") => Some(Self::Connection),
+                b'u' if Self::eq10(bytes, b"user-agent") => Some(Self::UserAgent),
+                _ => None,
             },
-            _ => {}
-        }
-        None
-    }
-
-    /// Match headers with name length 12–25.
-    #[inline]
-    const fn match_long(bytes: &[u8]) -> Option<Self> {
-        match bytes.len() {
             12 => {
-                if Self::eq_ci(bytes, b"content-type") {
+                if Self::eq12(bytes, b"content-type") {
                     return Some(Self::ContentType);
                 }
+                None
             }
             13 => match bytes[0] | 0x20 {
-                b'a' => {
-                    if Self::eq_ci(bytes, b"authorization") {
-                        return Some(Self::Authorization);
-                    }
-                }
-                b'c' => {
-                    if Self::eq_ci(bytes, b"cache-control") {
-                        return Some(Self::CacheControl);
-                    }
-                }
-                b'i' => {
-                    if Self::eq_ci(bytes, b"if-none-match") {
-                        return Some(Self::IfNoneMatch);
-                    }
-                }
-                _ => {}
+                b'a' if Self::eq13(bytes, b"authorization") => Some(Self::Authorization),
+                b'c' if Self::eq13(bytes, b"cache-control") => Some(Self::CacheControl),
+                b'i' if Self::eq13(bytes, b"if-none-match") => Some(Self::IfNoneMatch),
+                _ => None,
             },
             14 => {
-                if Self::eq_ci(bytes, b"content-length") {
+                if Self::eq14(bytes, b"content-length") {
                     return Some(Self::ContentLength);
                 }
+                None
             }
             15 => {
                 // Accept-Encoding and Accept-Language share first byte;
                 // discriminate on byte 7 ('e' vs 'l').
-                if bytes[0] | 0x20 == b'a' {
-                    match bytes[7] | 0x20 {
-                        b'e' => {
-                            if Self::eq_ci(bytes, b"accept-encoding") {
-                                return Some(Self::AcceptEncoding);
-                            }
-                        }
-                        b'l' => {
-                            if Self::eq_ci(bytes, b"accept-language") {
-                                return Some(Self::AcceptLanguage);
-                            }
-                        }
-                        _ => {}
-                    }
+                if bytes[0] | 0x20 != b'a' {
+                    return None;
+                }
+                match bytes[7] | 0x20 {
+                    b'e' if Self::eq15(bytes, b"accept-encoding") => Some(Self::AcceptEncoding),
+                    b'l' if Self::eq15(bytes, b"accept-language") => Some(Self::AcceptLanguage),
+                    _ => None,
                 }
             }
             17 => match bytes[0] | 0x20 {
-                b'i' => {
-                    if Self::eq_ci(bytes, b"if-modified-since") {
-                        return Some(Self::IfModifiedSince);
-                    }
-                }
-                b't' => {
-                    if Self::eq_ci(bytes, b"transfer-encoding") {
-                        return Some(Self::TransferEncoding);
-                    }
-                }
-                _ => {}
+                b'i' if Self::eq17(bytes, b"if-modified-since") => Some(Self::IfModifiedSince),
+                b't' if Self::eq17(bytes, b"transfer-encoding") => Some(Self::TransferEncoding),
+                _ => None,
             },
             25 => {
-                if Self::eq_ci(bytes, b"upgrade-insecure-requests") {
+                if Self::eq25(bytes, b"upgrade-insecure-requests") {
                     return Some(Self::UpgradeInsecureRequests);
                 }
+                None
             }
-            _ => {}
+            _ => None,
         }
-        None
     }
 
     #[inline]
@@ -723,5 +905,39 @@ impl StatusCode {
             Self::ServiceUnavailable => b"HTTP/1.1 503 Service Unavailable\r\n",
             Self::GatewayTimeout => b"HTTP/1.1 504 Gateway Timeout\r\n",
         }
+    }
+}
+
+impl fmt::Display for StatusCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.code(), self.reason())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_display() {
+        assert_eq!(Method::Get.to_string(), "GET");
+        assert_eq!(Method::Post.to_string(), "POST");
+        assert_eq!(Method::Options.to_string(), "OPTIONS");
+    }
+
+    #[test]
+    fn http_version_display() {
+        assert_eq!(HttpVersion::Http10.to_string(), "HTTP/1.0");
+        assert_eq!(HttpVersion::Http11.to_string(), "HTTP/1.1");
+    }
+
+    #[test]
+    fn status_code_display() {
+        assert_eq!(StatusCode::Ok.to_string(), "200 OK");
+        assert_eq!(StatusCode::NotFound.to_string(), "404 Not Found");
+        assert_eq!(
+            StatusCode::InternalServerError.to_string(),
+            "500 Internal Server Error"
+        );
     }
 }

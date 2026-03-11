@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 
 use crate::ascii::HttpChar;
+use crate::error::Error;
 use crate::headers::{Header, HeaderName, StatusCode};
 use crate::validate::HttpValidate;
 
@@ -131,27 +132,34 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
     ///
     /// # Errors
     ///
-    /// Returns `io::Error` if the number of headers exceeds `MAX_HDRS`,
+    /// Returns [`Error`] if the number of headers exceeds `MAX_HDRS`,
     /// or if the header name or value contains forbidden bytes.
-    pub fn header(mut self, name: impl HeaderName<'resp>, value: &'resp [u8]) -> io::Result<Self> {
+    pub fn header(
+        mut self,
+        name: impl HeaderName<'resp>,
+        value: &'resp [u8],
+    ) -> Result<Self, Error> {
         if self.header_count >= MAX_HDRS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "response header capacity exceeded",
-            ));
+            )
+            .into());
         }
         let name_bytes = name.as_header_bytes();
         if !name_bytes.is_valid_token() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "response header name contains invalid byte",
-            ));
+            )
+            .into());
         }
         if !value.is_valid_header_value() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "response header value contains forbidden byte (NUL, CR, or LF)",
-            ));
+            )
+            .into());
         }
         // Reject duplicate Content-Length headers — ambiguous framing that
         // downstream parsers may resolve inconsistently. O(1) via index.
@@ -160,7 +168,8 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "duplicate Content-Length header",
-                ));
+                )
+                .into());
             }
             self.content_length_idx = Some(self.header_count);
         }
@@ -245,66 +254,48 @@ impl<'resp, const MAX_HDRS: usize> Response<'resp, MAX_HDRS> {
 
     /// Write headers, then stream the body from a reader.
     ///
-    /// The caller **must** set `Content-Length` or `Transfer-Encoding`
-    /// before calling this — the response cannot infer framing from the
-    /// reader. Returns an error if neither is present, since the resulting
-    /// response would have ambiguous message boundaries.
+    /// The caller **must** set `Content-Length` before calling this — the
+    /// response needs a declared body length to frame the message correctly.
+    /// The reader is limited to exactly `Content-Length` bytes to prevent
+    /// writing more data than declared (response desync).
+    ///
+    /// To stream a chunked response, use [`write_headers_to`](Self::write_headers_to)
+    /// and encode the chunks manually.
     ///
     /// Does **not** flush — the caller controls flushing.
     ///
     /// # Errors
     ///
-    /// Returns `io::Error` if writing or reading fails, or if neither
-    /// `Content-Length` nor `Transfer-Encoding` is set.
+    /// Returns `io::Error` if writing or reading fails, or if
+    /// `Content-Length` is absent or invalid.
     pub fn write_streaming(self, writer: &mut impl Write, body: &mut impl Read) -> io::Result<()> {
-        let mut content_length: Option<u64> = None;
-        let mut has_transfer_encoding = false;
-
         // O(1) Content-Length lookup via stored index.
-        if let Some(cl_idx) = self.content_length_idx {
-            let val = std::str::from_utf8(self.headers[cl_idx].value())
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok());
-            content_length = Some(val.ok_or_else(|| {
+        let content_length = self.content_length_idx.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "streaming response requires Content-Length header; \
+                 use write_headers_to and encode chunks manually for chunked responses",
+            )
+        })?;
+
+        let limit = std::str::from_utf8(self.headers[content_length].value())
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Content-Length is not a valid integer",
                 )
-            })?);
-        }
-
-        // Still need a linear scan for Transfer-Encoding (no stored index).
-        for i in 0..self.header_count {
-            if self.headers[i]
-                .name()
-                .eq_ignore_ascii_case(b"Transfer-Encoding")
-            {
-                has_transfer_encoding = true;
-                break;
-            }
-        }
-
-        if content_length.is_none() && !has_transfer_encoding {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "streaming response requires Content-Length or Transfer-Encoding header",
-            ));
-        }
+            })?;
 
         self.write_headers_to(writer)?;
 
-        // When Content-Length is set, limit the reader to exactly that many
-        // bytes to prevent writing more data than declared (response desync).
-        if let Some(limit) = content_length {
-            let copied = io::copy(&mut body.take(limit), writer)?;
-            if copied < limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "body reader produced fewer bytes than Content-Length",
-                ));
-            }
-        } else {
-            io::copy(body, writer)?;
+        let copied = io::copy(&mut body.take(limit), writer)?;
+        if copied < limit {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "body reader produced fewer bytes than Content-Length",
+            ));
         }
 
         Ok(())
@@ -683,15 +674,15 @@ mod tests {
     }
 
     #[test]
-    fn streaming_accepts_transfer_encoding() {
+    fn streaming_rejects_transfer_encoding_without_content_length() {
         let mut reader = &b"4\r\nbody\r\n0\r\n\r\n"[..];
         let mut out = Vec::new();
-        Response::<16>::new(StatusCode::Ok)
+        let err = Response::<16>::new(StatusCode::Ok)
             .header("Transfer-Encoding", b"chunked")
             .unwrap()
             .write_streaming(&mut out, &mut reader)
-            .unwrap();
-        assert!(!out.is_empty());
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

@@ -391,6 +391,21 @@ impl HttpValidate for [u8] {
     #[inline]
     fn trim_ows(&self) -> &[u8] {
         let len = self.len();
+        if len == 0 {
+            return self;
+        }
+
+        // Fast path: most header values start with a non-OWS byte
+        // (the colon is immediately followed by the value).
+        let first = self[0];
+        let last = self[len - 1];
+        let first_ok = first != HttpChar::Space && first != HttpChar::HorizontalTab;
+        let last_ok = last != HttpChar::Space && last != HttpChar::HorizontalTab;
+        if first_ok && last_ok {
+            return self;
+        }
+
+        // Slow path: scan from the edges.
         let mut start = 0;
         while start < len {
             if self[start] != HttpChar::Space && self[start] != HttpChar::HorizontalTab {

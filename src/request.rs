@@ -129,6 +129,33 @@ impl<'buf, const MAX_HDRS: usize> ReadRequest<'buf, MAX_HDRS> {
             max_body_size,
         )
     }
+
+    /// Stream the request body with compile-time configuration.
+    ///
+    /// Like [`stream_body_to`](Self::stream_body_to) but all tunables
+    /// are const generics:
+    ///
+    /// - `CHUNK_LINE_BUF` — stack buffer size for chunk size lines
+    /// - `MAX_BODY_SIZE` — maximum decoded body bytes
+    ///
+    /// See [`stream_body_with`](crate::body::stream_body_with) for details.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if the body is malformed, exceeds `MAX_BODY_SIZE`,
+    /// or the connection closes prematurely.
+    pub fn stream_body_to_with<const CHUNK_LINE_BUF: usize, const MAX_BODY_SIZE: u64>(
+        &self,
+        reader: &mut impl io::BufRead,
+        writer: &mut impl io::Write,
+    ) -> Result<u64, Error> {
+        crate::body::stream_body_with::<CHUNK_LINE_BUF, MAX_BODY_SIZE>(
+            reader,
+            writer,
+            self.prefetch,
+            self.request.body_kind(),
+        )
+    }
 }
 
 /// Parse a Content-Length header value as a decimal u64.
@@ -172,6 +199,8 @@ pub struct Request<'buf, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
     /// O(1) lookup table: maps `RequestHeader` discriminant → index in
     /// `headers`. `u8::MAX` means "not present".
     known: [u8; RequestHeader::COUNT],
+    /// Cached parsed Content-Length value. Validated at parse time.
+    content_length: Option<u64>,
 }
 
 impl<const MAX_HDRS: usize> std::fmt::Debug for Request<'_, MAX_HDRS> {
@@ -275,14 +304,12 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
 
     /// Returns the Content-Length value if the header is present.
     ///
-    /// The value is guaranteed valid (validated at parse time). Returns
+    /// The value was parsed and validated at parse time. Returns
     /// `None` only when the header is absent.
     #[inline]
     #[must_use]
-    pub fn content_length(&self) -> Option<u64> {
-        let value = self.header(RequestHeader::ContentLength)?;
-        // Safety: parse() validates this is a valid decimal at parse time.
-        parse_content_length(value)
+    pub const fn content_length(&self) -> Option<u64> {
+        self.content_length
     }
 
     /// Returns how the request body is framed.
@@ -295,14 +322,16 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     /// Do not call on a `Request` constructed outside `parse()`.
     #[inline]
     #[must_use]
-    pub fn body_kind(&self) -> crate::body::BodyKind {
+    pub const fn body_kind(&self) -> crate::body::BodyKind {
         use crate::body::BodyKind;
 
-        if self.header(RequestHeader::TransferEncoding).is_some() {
+        if self.known[RequestHeader::TransferEncoding as usize] != u8::MAX {
             return BodyKind::Chunked;
         }
-        self.content_length()
-            .map_or(BodyKind::None, BodyKind::ContentLength)
+        match self.content_length {
+            Some(len) => BodyKind::ContentLength(len),
+            None => BodyKind::None,
+        }
     }
 
     /// Read HTTP headers from a reader into the caller-provided buffer.
@@ -396,6 +425,29 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     fn parse_impl(header_bytes: &'buf [u8]) -> Result<Self, ParseErrorKind> {
         // Compile-time guarantee that header indices fit in u8.
         const { assert!(MAX_HDRS < u8::MAX as usize, "MAX_HDRS must be <= 254") }
+
+        let (method, path, version, request_line_len) = Self::parse_request_line(header_bytes)?;
+
+        let (headers, known, header_count) = Self::parse_headers(header_bytes, request_line_len)?;
+
+        let content_length = Self::validate_semantics(method, version, &headers, &known)?;
+
+        Ok(Request {
+            method,
+            version,
+            path,
+            headers,
+            header_count,
+            known,
+            content_length,
+        })
+    }
+
+    /// Parse the first line: `METHOD SP path SP HTTP/x.y CRLF`.
+    /// Returns (method, path, version, bytes consumed including CRLF).
+    fn parse_request_line(
+        header_bytes: &'buf [u8],
+    ) -> Result<(Method, &'buf [u8], HttpVersion, usize), ParseErrorKind> {
         let line_end = header_bytes
             .find_crlf(0)
             .ok_or(ParseErrorKind::NoRequestLine)?;
@@ -435,18 +487,25 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
         let version =
             HttpVersion::from_bytes(version_bytes).ok_or(ParseErrorKind::UnsupportedHttpVersion)?;
 
+        Ok((method, path, version, line_end + 2))
+    }
+
+    /// Parse all header lines after the request line.
+    /// Returns (headers array, known-header index table, header count).
+    fn parse_headers(
+        header_bytes: &'buf [u8],
+        start: usize,
+    ) -> Result<([Header<'buf>; MAX_HDRS], [u8; RequestHeader::COUNT], usize), ParseErrorKind> {
         let mut headers = [Header::EMPTY; MAX_HDRS];
         let mut known = [u8::MAX; RequestHeader::COUNT];
         let mut header_count: usize = 0;
-        let mut pos = line_end + 2;
+        let mut pos = start;
         let mut found_end = false;
 
         while pos < header_bytes.len() {
             let remaining = &header_bytes[pos..];
 
             // Check for empty line (header terminator \r\n).
-            // The length check above guarantees [0] and [1] are in bounds;
-            // LLVM elides the bounds checks anyway.
             if remaining.len() >= 2
                 && remaining[0] == HttpChar::CarriageReturn
                 && remaining[1] == HttpChar::LineFeed
@@ -486,7 +545,6 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             }
 
             header_count += 1;
-
             pos += span.line_end + 2;
         }
 
@@ -494,21 +552,31 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             return Err(ParseErrorKind::IncompleteHeaders);
         }
 
-        // Use the O(1) lookup table for conflict detection — no extra scans.
+        Ok((headers, known, header_count))
+    }
+
+    /// Validate header semantics: TE/CL conflicts, Content-Length parsing,
+    /// Host requirement. Returns cached `content_length`.
+    fn validate_semantics(
+        method: Method,
+        version: HttpVersion,
+        headers: &[Header<'buf>; MAX_HDRS],
+        known: &[u8; RequestHeader::COUNT],
+    ) -> Result<Option<u64>, ParseErrorKind> {
         let has_te = known[RequestHeader::TransferEncoding as usize] != u8::MAX;
         let has_cl = known[RequestHeader::ContentLength as usize] != u8::MAX;
 
-        // Validate Content-Length is a valid decimal number at parse time.
-        // An invalid value that a proxy might interpret differently is a
-        // request smuggling vector — reject it early rather than silently
-        // treating it as "no body".
-        if has_cl {
+        // Parse and cache Content-Length at parse time. An invalid value
+        // that a proxy might interpret differently is a request smuggling
+        // vector — reject it early rather than silently treating it as
+        // "no body".
+        let content_length = if has_cl {
             let cl_idx = known[RequestHeader::ContentLength as usize] as usize;
             let cl_value = headers[cl_idx].value();
-            if parse_content_length(cl_value).is_none() {
-                return Err(ParseErrorKind::InvalidContentLength);
-            }
-        }
+            Some(parse_content_length(cl_value).ok_or(ParseErrorKind::InvalidContentLength)?)
+        } else {
+            None
+        };
 
         // Validate Transfer-Encoding is "chunked" (case-insensitive).
         // RFC 7230 §3.3.3: if a TE we don't understand is received, we
@@ -541,14 +609,7 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
             return Err(ParseErrorKind::MissingHostHeader);
         }
 
-        Ok(Request {
-            method,
-            version,
-            path,
-            headers,
-            header_count,
-            known,
-        })
+        Ok(content_length)
     }
 }
 

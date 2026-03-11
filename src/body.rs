@@ -169,11 +169,19 @@ fn read_byte(reader: &mut impl BufRead) -> Result<u8, Error> {
     Ok(b)
 }
 
+/// Default stack buffer size for chunk size lines (512 bytes).
+///
+/// Accommodates arbitrary chunk extensions (RFC 7230 §4.1.1).
+/// Pass a different value via the const generic on
+/// [`stream_body_with`] to adjust.
+pub const DEFAULT_CHUNK_LINE_BUF: usize = 512;
+
 /// Read a chunk size line (`<hex>[;ext]\r\n`) from a buffered reader.
 /// Uses `fill_buf`/`consume` to batch reads from the underlying source.
-fn read_chunk_size_line(reader: &mut impl BufRead) -> Result<u64, Error> {
-    // 512 bytes accommodates arbitrary chunk extensions (RFC 7230 §4.1.1).
-    let mut line = [0u8; 512];
+///
+/// The const generic `BUF` controls the stack buffer size for the line.
+fn read_chunk_size_line<const BUF: usize>(reader: &mut impl BufRead) -> Result<u64, Error> {
+    let mut line = [0u8; BUF];
     let mut len = 0;
 
     loop {
@@ -209,8 +217,15 @@ fn read_chunk_size_line(reader: &mut impl BufRead) -> Result<u64, Error> {
     }
 }
 
+/// Maximum bytes consumed while skipping trailer headers (8 KiB).
+/// Prevents a malicious client from sending an infinite trailer stream.
+const MAX_TRAILER_SIZE: usize = 8192;
+
 /// Skip trailer headers after the final chunk, consuming through the
 /// terminating `\r\n`.
+///
+/// Reads at most [`MAX_TRAILER_SIZE`] bytes. Returns an error if the
+/// trailers are not terminated within that limit.
 ///
 /// Uses a proper state machine so that `\r` and `\n` arriving in
 /// separate reads are handled correctly.
@@ -229,8 +244,13 @@ fn skip_trailers(reader: &mut impl BufRead) -> Result<(), Error> {
     }
 
     let mut state = State::LineStart;
+    let mut consumed: usize = 0;
     loop {
         let b = read_byte(reader)?;
+        consumed += 1;
+        if consumed > MAX_TRAILER_SIZE {
+            return Err(Error::from(BodyErrorKind::MalformedChunkedEncoding));
+        }
         state = match (state, b) {
             (State::LineStart, b'\r') => State::TerminalCr,
             (State::TerminalCr, b'\n') => return Ok(()),
@@ -247,7 +267,7 @@ fn skip_trailers(reader: &mut impl BufRead) -> Result<(), Error> {
 }
 
 /// Stream a chunked body from `source` to `writer`, decoding on the fly.
-fn stream_chunked(
+fn stream_chunked<const CHUNK_LINE_BUF: usize>(
     source: &mut impl BufRead,
     writer: &mut impl Write,
     max_body_size: u64,
@@ -255,7 +275,7 @@ fn stream_chunked(
     let mut total = 0u64;
 
     loop {
-        let chunk_size = read_chunk_size_line(source)?;
+        let chunk_size = read_chunk_size_line::<CHUNK_LINE_BUF>(source)?;
         if chunk_size == 0 {
             skip_trailers(source)?;
             break;
@@ -288,6 +308,9 @@ fn stream_chunked(
 
 /// Stream the request body from a reader to a writer.
 ///
+/// Uses [`DEFAULT_CHUNK_LINE_BUF`] (512 bytes) for the chunk size line
+/// buffer. Use [`stream_body_with`] to specify a custom buffer size.
+///
 /// Body bytes already in the header buffer (`prefetch`) are written
 /// first, then remaining data is read from `reader`. For chunked
 /// encoding, chunk framing is stripped on the fly — only decoded body
@@ -307,6 +330,45 @@ fn stream_chunked(
 /// connection closes before the body is complete.
 /// Returns chunked decoding errors for malformed input.
 pub fn stream_body(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    prefetch: &[u8],
+    kind: BodyKind,
+    max_body_size: u64,
+) -> Result<u64, Error> {
+    stream_body_impl::<DEFAULT_CHUNK_LINE_BUF>(reader, writer, prefetch, kind, max_body_size)
+}
+
+/// Stream the request body with compile-time configuration.
+///
+/// Like [`stream_body`] but all tunables are const generics:
+///
+/// - `CHUNK_LINE_BUF` — stack buffer size for chunk size lines during
+///   chunked transfer decoding. A larger buffer accommodates chunk
+///   extensions (RFC 7230 §4.1.1); a smaller one saves stack space.
+///   Has no effect when `kind` is not [`BodyKind::Chunked`].
+///
+/// - `MAX_BODY_SIZE` — maximum decoded body bytes. Returns
+///   <code>[Error::Body]([BodyErrorKind::BodyTooLarge])</code> if exceeded.
+///
+/// # Errors
+///
+/// Returns <code>[Error::Body]([BodyErrorKind::BodyTooLarge])</code> if the
+/// body exceeds `MAX_BODY_SIZE`.
+/// Returns <code>[Error::Body]([BodyErrorKind::UnexpectedEof])</code> if the
+/// connection closes before the body is complete.
+/// Returns chunked decoding errors for malformed input.
+pub fn stream_body_with<const CHUNK_LINE_BUF: usize, const MAX_BODY_SIZE: u64>(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    prefetch: &[u8],
+    kind: BodyKind,
+) -> Result<u64, Error> {
+    stream_body_impl::<CHUNK_LINE_BUF>(reader, writer, prefetch, kind, MAX_BODY_SIZE)
+}
+
+/// Shared implementation for [`stream_body`] and [`stream_body_with`].
+fn stream_body_impl<const CHUNK_LINE_BUF: usize>(
     reader: &mut impl BufRead,
     writer: &mut impl Write,
     prefetch: &[u8],
@@ -345,7 +407,7 @@ pub fn stream_body(
             // Use a BufReader over the chain to provide BufRead.
             let cursor = io::Cursor::new(prefetch);
             let mut source = io::BufReader::new(cursor.chain(reader));
-            stream_chunked(&mut source, writer, max_body_size)
+            stream_chunked::<CHUNK_LINE_BUF>(&mut source, writer, max_body_size)
         }
     }
 }
@@ -820,5 +882,102 @@ mod tests {
         let err = Error::from(io_err);
         let back: io::Error = err.into();
         assert_eq!(back.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    // -- Trailer byte limit -------------------------------------------------
+
+    #[test]
+    fn stream_chunked_trailers_within_limit() {
+        let mut trailer = Vec::new();
+        // ~200 bytes of trailers, well within 8 KiB.
+        for i in 0..5 {
+            trailer.extend_from_slice(format!("X-Trailer-{i}: value-{i}\r\n").as_bytes());
+        }
+        trailer.extend_from_slice(b"\r\n");
+
+        let mut input = b"5\r\nhello\r\n0\r\n".to_vec();
+        input.extend_from_slice(&trailer);
+
+        let mut out = Vec::new();
+        let n = stream_body(
+            &mut input.as_slice(),
+            &mut out,
+            b"",
+            BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
+        )
+        .unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn stream_chunked_trailers_exceed_limit() {
+        // Build trailers that exceed MAX_TRAILER_SIZE (8 KiB).
+        let mut trailer = Vec::new();
+        for i in 0..500 {
+            trailer.extend_from_slice(format!("X-T-{i}: {}\r\n", "x".repeat(20)).as_bytes());
+        }
+        // Don't terminate — the limit should fire first.
+
+        let mut input = b"5\r\nhello\r\n0\r\n".to_vec();
+        input.extend_from_slice(&trailer);
+
+        let mut out = Vec::new();
+        let err = stream_body(
+            &mut input.as_slice(),
+            &mut out,
+            b"",
+            BodyKind::Chunked,
+            UNLIMITED_BODY_SIZE,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Body(BodyErrorKind::MalformedChunkedEncoding)
+        ));
+    }
+
+    // -- Custom chunk line buffer -------------------------------------------
+
+    #[test]
+    fn stream_body_with_custom_chunk_buf() {
+        let mut out = Vec::new();
+        let n = stream_body_with::<64, { UNLIMITED_BODY_SIZE }>(
+            &mut &b"5\r\nhello\r\n0\r\n\r\n"[..],
+            &mut out,
+            b"",
+            BodyKind::Chunked,
+        )
+        .unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn stream_body_with_tiny_chunk_buf_rejects_long_extension() {
+        // Chunk size line with extension exceeds 16-byte buffer.
+        let mut out = Vec::new();
+        let err = stream_body_with::<16, { UNLIMITED_BODY_SIZE }>(
+            &mut &b"5;extension=very-long-value\r\nhello\r\n0\r\n\r\n"[..],
+            &mut out,
+            b"",
+            BodyKind::Chunked,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Body(BodyErrorKind::InvalidChunkSize)));
+    }
+
+    #[test]
+    fn stream_body_with_const_max_body_size() {
+        let mut out = Vec::new();
+        let err = stream_body_with::<{ DEFAULT_CHUNK_LINE_BUF }, 4>(
+            &mut &b"5\r\nhello\r\n0\r\n\r\n"[..],
+            &mut out,
+            b"",
+            BodyKind::Chunked,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Body(BodyErrorKind::BodyTooLarge)));
     }
 }
