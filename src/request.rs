@@ -4,7 +4,8 @@ use crate::ascii::HttpChar;
 use crate::bytes::ByteSearch;
 use crate::error::{Error, ParseErrorKind, ReadError};
 use crate::headers::{Header, HeaderName, HttpVersion, Method, RequestHeader};
-use crate::validate::{HttpValidate, TCHAR};
+use crate::scan::scan_header_line;
+use crate::validate::HttpValidate;
 
 /// Default maximum byte size for HTTP headers (8 KiB).
 pub const DEFAULT_MAX_HEADER_SIZE: usize = 8192;
@@ -12,427 +13,54 @@ pub const DEFAULT_MAX_HEADER_SIZE: usize = 8192;
 /// Default maximum number of headers to parse.
 pub const DEFAULT_MAX_HEADERS: usize = 32;
 
-/// Result of a fused header-line scan: positions of both the colon and the
-/// `\r\n` terminator, found and validated in a single pass.
-struct HeaderLineSpan {
-    colon: usize,
-    line_end: usize,
-}
-
-/// Fused single-pass header line scanner. Finds both the colon (`:`) and
-/// the `\r\n` terminator while validating:
-///   - Header name bytes (before colon) are valid TCHAR
-///   - Header value bytes (after colon) contain no NUL, bare CR, or bare LF
-///   - The colon is not at position 0 (empty header name)
-///
-/// This replaces the previous two-pass approach (`find_crlf_validated` then
-/// `find_colon_validated`) — eliminating ~13% of parse time by avoiding
-/// re-scanning the header name bytes.
-/// Scalar header line scanner. Picks up from byte offset `start` with an
-/// optional already-discovered colon position (set by the SIMD fast path).
-#[inline]
-fn scan_header_line_scalar(
-    buf: &[u8],
-    start: usize,
-    mut colon_pos: Option<usize>,
-) -> Result<HeaderLineSpan, ParseErrorKind> {
-    let len = buf.len();
-    let mut i = start;
-    while i < len {
-        let b = buf[i];
-        if let Some(colon) = colon_pos {
-            if b == HttpChar::CarriageReturn {
-                if i + 1 < len && buf[i + 1] == HttpChar::LineFeed {
-                    return Ok(HeaderLineSpan { colon, line_end: i });
-                }
-                return Err(ParseErrorKind::MalformedHeader);
-            }
-            if b == HttpChar::LineFeed || b == HttpChar::Null {
-                return Err(ParseErrorKind::MalformedHeader);
-            }
-        } else if b == HttpChar::Colon {
-            if i == 0 {
-                return Err(ParseErrorKind::MalformedHeader);
-            }
-            colon_pos = Some(i);
-        } else if !TCHAR[b as usize] {
-            return Err(ParseErrorKind::MalformedHeader);
-        }
-        i += 1;
-    }
-    Err(ParseErrorKind::MalformedHeader)
-}
-
-// ---------------------------------------------------------------------------
-// Shared bitmask-based scan_header_line (SSE2 + wasm SIMD)
-// ---------------------------------------------------------------------------
-
-/// Generates a bitmask-based `scan_header_line` using `simd_splat!`,
-/// `simd_load!`, and `simd_mask!` helper macros defined by each call site.
-/// `simd_mask!(chunk, vec)` must return a `u32` bitmask of matching lanes.
-macro_rules! impl_bitmask_scan_header_line {
-    () => {
-        /// Safety: all SIMD loads stay within `buf[i..i+16]`
-        /// where `i + 16 <= buf.len()`.
-        #[inline]
-        pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, ParseErrorKind> {
-            let len = buf.len();
-            unsafe {
-                let v_cr = simd_splat!(HttpChar::CarriageReturn.as_u8());
-                let v_lf = simd_splat!(HttpChar::LineFeed.as_u8());
-                let v_nul = simd_splat!(HttpChar::Null.as_u8());
-                let v_colon = simd_splat!(HttpChar::Colon.as_u8());
-                let mut i = 0;
-                let mut colon_pos: Option<usize> = None;
-
-                while i + 16 <= len {
-                    let chunk = simd_load!(buf.as_ptr().add(i));
-                    let cr_mask = simd_mask!(chunk, v_cr);
-                    let lf_mask = simd_mask!(chunk, v_lf);
-                    let nul_mask = simd_mask!(chunk, v_nul);
-
-                    if colon_pos.is_none() {
-                        let colon_mask = simd_mask!(chunk, v_colon);
-
-                        if colon_mask != 0 {
-                            let colon_bit = colon_mask.trailing_zeros() as usize;
-                            let cpos = i + colon_bit;
-
-                            if cpos == 0 {
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
-
-                            for j in i..cpos {
-                                if !TCHAR[*buf.get_unchecked(j) as usize] {
-                                    return Err(ParseErrorKind::MalformedHeader);
-                                }
-                            }
-
-                            colon_pos = Some(cpos);
-
-                            if cr_mask != 0 {
-                                let cr_bit = cr_mask.trailing_zeros() as usize;
-                                if cr_bit > colon_bit {
-                                    let pos = i + cr_bit;
-                                    let before_cr = (1u32 << cr_bit) - 1;
-                                    let after_colon = !((1u32 << (colon_bit + 1)) - 1);
-                                    let value_mask = before_cr & after_colon;
-                                    if ((nul_mask | lf_mask) & value_mask) != 0 {
-                                        return Err(ParseErrorKind::MalformedHeader);
-                                    }
-                                    if pos + 1 < len
-                                        && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed
-                                    {
-                                        return Ok(HeaderLineSpan {
-                                            colon: cpos,
-                                            line_end: pos,
-                                        });
-                                    }
-                                    return Err(ParseErrorKind::MalformedHeader);
-                                }
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
-
-                            let after_colon = !((1u32 << (colon_bit + 1)) - 1);
-                            if ((nul_mask | lf_mask) & after_colon) != 0 {
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
-
-                            i += 16;
-                            continue;
-                        }
-
-                        if (cr_mask | lf_mask | nul_mask) != 0 {
-                            return Err(ParseErrorKind::MalformedHeader);
-                        }
-                        for j in i..i + 16 {
-                            if !TCHAR[*buf.get_unchecked(j) as usize] {
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
-                        }
-                    } else {
-                        if cr_mask != 0 {
-                            let cr_bit = cr_mask.trailing_zeros();
-                            let pos = i + cr_bit as usize;
-
-                            let before_mask = (1u32 << cr_bit) - 1;
-                            if ((nul_mask | lf_mask) & before_mask) != 0 {
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
-
-                            if pos + 1 < len && *buf.get_unchecked(pos + 1) == HttpChar::LineFeed {
-                                return Ok(HeaderLineSpan {
-                                    colon: colon_pos.unwrap_unchecked(),
-                                    line_end: pos,
-                                });
-                            }
-                            return Err(ParseErrorKind::MalformedHeader);
-                        }
-
-                        if (nul_mask | lf_mask) != 0 {
-                            return Err(ParseErrorKind::MalformedHeader);
-                        }
-                    }
-
-                    i += 16;
-                }
-
-                scan_header_line_scalar(buf, i, colon_pos)
-            }
-        }
-    };
-}
-
-// ---------------------------------------------------------------------------
-// Architecture-specific scan_header_line implementations
-// ---------------------------------------------------------------------------
-
-#[cfg(target_arch = "x86_64")]
-#[allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_ptr_alignment
-)]
-mod scan_sse2 {
-    use std::arch::x86_64::{
-        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
-    };
-
-    use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
-    use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
-
-    macro_rules! simd_splat {
-        ($val:expr) => {
-            _mm_set1_epi8($val as i8)
-        };
-    }
-    macro_rules! simd_load {
-        ($ptr:expr) => {
-            _mm_loadu_si128(($ptr).cast::<__m128i>())
-        };
-    }
-    macro_rules! simd_mask {
-        ($chunk:expr, $vec:expr) => {
-            _mm_movemask_epi8(_mm_cmpeq_epi8($chunk, $vec)) as u32
-        };
-    }
-
-    impl_bitmask_scan_header_line!();
-}
-
-#[cfg(target_arch = "aarch64")]
-mod scan_neon {
-    use std::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
-
-    use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
-    use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
-
-    /// NEON fused header line scanner. Uses `vmaxvq_u8` to detect whether
-    /// interesting bytes (CR, LF, NUL, colon) exist in each 16-byte chunk,
-    /// then scans the 16-byte window byte-by-byte to extract exact
-    /// positions before continuing SIMD on the next chunk. This avoids
-    /// the NEON movemask gap while still processing multiple SIMD chunks
-    /// per header line (unlike the previous version that bailed to scalar
-    /// for the entire remainder on the first interesting byte).
-    ///
-    /// Safety: NEON is guaranteed on all aarch64 processors.
-    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
-    #[inline]
-    #[allow(clippy::cast_sign_loss)]
-    pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, ParseErrorKind> {
-        let len = buf.len();
-        unsafe {
-            let v_cr = vdupq_n_u8(HttpChar::CarriageReturn.as_u8());
-            let v_lf = vdupq_n_u8(HttpChar::LineFeed.as_u8());
-            let v_nul = vdupq_n_u8(HttpChar::Null.as_u8());
-            let v_colon = vdupq_n_u8(HttpChar::Colon.as_u8());
-            let mut i = 0;
-            let mut colon_pos: Option<usize> = None;
-
-            while i + 16 <= len {
-                let chunk = vld1q_u8(buf.as_ptr().add(i));
-                let has_cr = vmaxvq_u8(vceqq_u8(chunk, v_cr)) != 0;
-                let has_lf = vmaxvq_u8(vceqq_u8(chunk, v_lf)) != 0;
-                let has_nul = vmaxvq_u8(vceqq_u8(chunk, v_nul)) != 0;
-
-                if colon_pos.is_none() {
-                    let has_colon = vmaxvq_u8(vceqq_u8(chunk, v_colon)) != 0;
-                    if !has_cr && !has_lf && !has_nul && !has_colon {
-                        // No interesting bytes — validate TCHAR for all 16.
-                        for j in i..i + 16 {
-                            if !TCHAR[*buf.get_unchecked(j) as usize] {
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
-                        }
-                        i += 16;
-                        continue;
-                    }
-
-                    // Interesting bytes in this chunk — scan inline to find
-                    // the colon (and possibly CR+LF) within the 16-byte
-                    // window, then continue SIMD on subsequent chunks.
-                    let chunk_end = i + 16;
-                    let mut j = i;
-
-                    // Phase 1: find the colon within this chunk.
-                    if has_colon {
-                        while j < chunk_end {
-                            let b = *buf.get_unchecked(j);
-                            if b == HttpChar::Colon {
-                                if j == 0 {
-                                    return Err(ParseErrorKind::MalformedHeader);
-                                }
-                                colon_pos = Some(j);
-                                j += 1;
-                                break;
-                            }
-                            if !TCHAR[b as usize] {
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
-                            j += 1;
-                        }
-                    } else {
-                        // No colon but has CR/LF/NUL — all are invalid
-                        // before the colon.
-                        return Err(ParseErrorKind::MalformedHeader);
-                    }
-
-                    // Phase 2: scan value bytes in the rest of this chunk.
-                    while j < chunk_end {
-                        let b = *buf.get_unchecked(j);
-                        if b == HttpChar::CarriageReturn {
-                            if j + 1 < len && *buf.get_unchecked(j + 1) == HttpChar::LineFeed {
-                                return Ok(HeaderLineSpan {
-                                    colon: colon_pos.unwrap_unchecked(),
-                                    line_end: j,
-                                });
-                            }
-                            return Err(ParseErrorKind::MalformedHeader);
-                        }
-                        if b == HttpChar::LineFeed || b == HttpChar::Null {
-                            return Err(ParseErrorKind::MalformedHeader);
-                        }
-                        j += 1;
-                    }
-
-                    i = chunk_end;
-                    continue;
-                }
-
-                // Already have colon — scanning value bytes.
-                if has_cr || has_lf || has_nul {
-                    // Scan the 16-byte window to find exact CR position.
-                    for j in i..i + 16 {
-                        let b = *buf.get_unchecked(j);
-                        if b == HttpChar::CarriageReturn {
-                            if j + 1 < len && *buf.get_unchecked(j + 1) == HttpChar::LineFeed {
-                                return Ok(HeaderLineSpan {
-                                    colon: colon_pos.unwrap_unchecked(),
-                                    line_end: j,
-                                });
-                            }
-                            return Err(ParseErrorKind::MalformedHeader);
-                        }
-                        if b == HttpChar::LineFeed || b == HttpChar::Null {
-                            return Err(ParseErrorKind::MalformedHeader);
-                        }
-                    }
-                    // vmaxvq_u8 detected a match, so we must have found it
-                    // and returned/errored above. If not, there is a logic
-                    // error — fall through to scalar as a safety net.
-                    return scan_header_line_scalar(buf, i, colon_pos);
-                }
-
-                i += 16;
-            }
-
-            scan_header_line_scalar(buf, i, colon_pos)
-        }
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(clippy::cast_sign_loss)]
-mod scan_wasm {
-    use std::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128_load};
-
-    use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
-    use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
-
-    macro_rules! simd_splat {
-        ($val:expr) => {
-            u8x16_splat($val)
-        };
-    }
-    macro_rules! simd_load {
-        ($ptr:expr) => {
-            v128_load(($ptr).cast())
-        };
-    }
-    macro_rules! simd_mask {
-        ($chunk:expr, $vec:expr) => {
-            u8x16_bitmask(u8x16_eq($chunk, $vec)) as u32
-        };
-    }
-
-    impl_bitmask_scan_header_line!();
-}
-
-/// Fused single-pass header line scanner. Finds both the colon (`:`) and
-/// the `\r\n` terminator while validating:
-///   - Header name bytes (before colon) are valid TCHAR
-///   - Header value bytes (after colon) contain no NUL, bare CR, or bare LF
-///   - The colon is not at position 0 (empty header name)
-///
-/// Dispatches to SSE2, NEON, wasm SIMD, or pure scalar depending on target.
-#[inline]
-fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, ParseErrorKind> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        scan_sse2::scan_header_line(buf)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        scan_neon::scan_header_line(buf)
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        scan_wasm::scan_header_line(buf)
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        all(target_arch = "wasm32", target_feature = "simd128")
-    )))]
-    {
-        scan_header_line_scalar(buf, 0, None)
-    }
-}
-
 /// Result of [`Request::read`]: the parsed request plus metadata about
 /// how many bytes were consumed from the reader.
 ///
 /// Body bytes that arrived in the same read as the headers are stored
-/// in `prefetch` — pass them (along with the original reader) to
+/// internally — pass them (along with the original reader) to
 /// [`stream_body_to`](Self::stream_body_to) to write the decoded body
 /// to any [`Write`](std::io::Write) destination.
 #[derive(Debug)]
 pub struct ReadRequest<'buf, const MAX_HDRS: usize = DEFAULT_MAX_HEADERS> {
-    /// The parsed HTTP request.
-    pub request: Request<'buf, MAX_HDRS>,
-    /// Body bytes already in the header buffer (from the read overshoot).
-    pub prefetch: &'buf [u8],
-    /// Byte offset in the buffer where the request body begins
-    /// (immediately after the `\r\n\r\n` header terminator).
-    pub body_offset: usize,
-    /// Total number of bytes read into the buffer.
-    pub bytes_read: usize,
+    request: Request<'buf, MAX_HDRS>,
+    prefetch: &'buf [u8],
+    body_offset: usize,
+    bytes_read: usize,
 }
 
-impl<const MAX_HDRS: usize> ReadRequest<'_, MAX_HDRS> {
+impl<'buf, const MAX_HDRS: usize> ReadRequest<'buf, MAX_HDRS> {
+    /// The parsed HTTP request.
+    #[inline]
+    pub const fn request(&self) -> &Request<'buf, MAX_HDRS> {
+        &self.request
+    }
+
+    /// Body bytes already in the header buffer (from the read overshoot).
+    ///
+    /// When using [`stream_body_to`](Self::stream_body_to), these bytes are
+    /// consumed automatically. This accessor is useful for manual body
+    /// handling or inspection.
+    #[inline]
+    #[must_use]
+    pub const fn prefetch(&self) -> &'buf [u8] {
+        self.prefetch
+    }
+
+    /// Byte offset in the buffer where the request body begins
+    /// (immediately after the `\r\n\r\n` header terminator).
+    #[inline]
+    #[must_use]
+    pub const fn body_offset(&self) -> usize {
+        self.body_offset
+    }
+
+    /// Total number of bytes read into the buffer.
+    #[inline]
+    #[must_use]
+    pub const fn bytes_read(&self) -> usize {
+        self.bytes_read
+    }
+
     /// Stream the request body from `reader` to `writer`.
     ///
     /// Uses [`DEFAULT_MAX_BODY_SIZE`](crate::body::DEFAULT_MAX_BODY_SIZE)
@@ -661,6 +289,10 @@ impl<'buf, const MAX_HDRS: usize> Request<'buf, MAX_HDRS> {
     ///
     /// Inspects Transfer-Encoding and Content-Length headers to determine
     /// whether the body uses chunked encoding, a known length, or is absent.
+    ///
+    /// **Invariant:** This assumes Transfer-Encoding has been validated as
+    /// "chunked" at parse time (`parse_impl` rejects unknown TE values).
+    /// Do not call on a `Request` constructed outside `parse()`.
     #[inline]
     #[must_use]
     pub fn body_kind(&self) -> crate::body::BodyKind {
@@ -1403,10 +1035,10 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&data[..]);
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
         let result: ReadRequest = Request::read(&mut cursor, &mut buf).unwrap();
-        assert_eq!(result.request.path(), b"/hello");
-        assert_eq!(result.request.header("Host"), Some(&b"localhost"[..]));
-        assert_eq!(result.body_offset, data.len());
-        assert_eq!(result.bytes_read, data.len());
+        assert_eq!(result.request().path(), b"/hello");
+        assert_eq!(result.request().header("Host"), Some(&b"localhost"[..]));
+        assert_eq!(result.body_offset(), data.len());
+        assert_eq!(result.bytes_read(), data.len());
     }
 
     #[test]
@@ -1416,8 +1048,8 @@ mod tests {
         let mut buf = [0u8; DEFAULT_MAX_HEADER_SIZE];
         let result: ReadRequest = Request::read(&mut cursor, &mut buf).unwrap();
         let header_len = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".len();
-        assert_eq!(result.body_offset, header_len);
-        assert_eq!(result.prefetch, b"body data here");
+        assert_eq!(result.body_offset(), header_len);
+        assert_eq!(result.prefetch(), b"body data here");
     }
 
     #[test]
@@ -1656,8 +1288,10 @@ mod tests {
         let err = Request::<DEFAULT_MAX_HEADERS>::parse(raw).unwrap_err();
         assert!(matches!(
             err,
-            Error::Parse(ParseErrorKind::MalformedRequestTarget)
-                | Error::Parse(ParseErrorKind::UnsupportedHttpVersion)
+            Error::Parse(
+                ParseErrorKind::MalformedRequestTarget
+                    | ParseErrorKind::UnsupportedHttpVersion,
+            )
         ));
     }
 
@@ -1749,8 +1383,8 @@ mod tests {
         let data = b"POST /api HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n\r\nhello";
         let mut buf = [0u8; 1024];
         let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
-        assert_eq!(rr.request.method(), Method::Post);
-        assert_eq!(rr.prefetch, b"hello");
+        assert_eq!(rr.request().method(), Method::Post);
+        assert_eq!(rr.prefetch(), b"hello");
 
         let mut body = Vec::new();
         let n = rr.stream_body_to(&mut &b""[..], &mut body).unwrap();
@@ -1764,7 +1398,7 @@ mod tests {
         let data = b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 11\r\n\r\n";
         let mut buf = [0u8; 1024];
         let rr = Request::<DEFAULT_MAX_HEADERS>::read(&data[..], &mut buf).unwrap();
-        assert!(rr.prefetch.is_empty());
+        assert!(rr.prefetch().is_empty());
 
         let mut body = Vec::new();
         let n = rr

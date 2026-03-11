@@ -506,6 +506,7 @@ impl RequestHeader {
 /// Use with [`crate::response::Response::header`] via [`as_str`](Self::as_str),
 /// or pass raw `&str` for non-standard headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResponseHeader {
     ContentType,
     ContentLength,
@@ -570,49 +571,119 @@ impl ResponseHeader {
 
 /// HTTP response status codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StatusCode {
+    // 1xx Informational
+    Continue,
+    SwitchingProtocols,
+
+    // 2xx Success
     Ok,
+    Created,
+    Accepted,
+    NoContent,
+
+    // 3xx Redirection
     MovedPermanently,
     Found,
+    SeeOther,
     NotModified,
+    TemporaryRedirect,
+    PermanentRedirect,
+
+    // 4xx Client Error
     BadRequest,
+    Unauthorized,
     Forbidden,
     NotFound,
     MethodNotAllowed,
+    Conflict,
+    Gone,
+    LengthRequired,
+    PayloadTooLarge,
+    UriTooLong,
+    UnsupportedMediaType,
+    UnprocessableEntity,
+    TooManyRequests,
+
+    // 5xx Server Error
     InternalServerError,
+    NotImplemented,
+    BadGateway,
     ServiceUnavailable,
+    GatewayTimeout,
 }
 
 impl StatusCode {
     #[must_use]
     pub const fn code(self) -> u16 {
         match self {
+            Self::Continue => 100,
+            Self::SwitchingProtocols => 101,
             Self::Ok => 200,
+            Self::Created => 201,
+            Self::Accepted => 202,
+            Self::NoContent => 204,
             Self::MovedPermanently => 301,
             Self::Found => 302,
+            Self::SeeOther => 303,
             Self::NotModified => 304,
+            Self::TemporaryRedirect => 307,
+            Self::PermanentRedirect => 308,
             Self::BadRequest => 400,
+            Self::Unauthorized => 401,
             Self::Forbidden => 403,
             Self::NotFound => 404,
             Self::MethodNotAllowed => 405,
+            Self::Conflict => 409,
+            Self::Gone => 410,
+            Self::LengthRequired => 411,
+            Self::PayloadTooLarge => 413,
+            Self::UriTooLong => 414,
+            Self::UnsupportedMediaType => 415,
+            Self::UnprocessableEntity => 422,
+            Self::TooManyRequests => 429,
             Self::InternalServerError => 500,
+            Self::NotImplemented => 501,
+            Self::BadGateway => 502,
             Self::ServiceUnavailable => 503,
+            Self::GatewayTimeout => 504,
         }
     }
 
     #[must_use]
     pub const fn reason(self) -> &'static str {
         match self {
+            Self::Continue => "Continue",
+            Self::SwitchingProtocols => "Switching Protocols",
             Self::Ok => "OK",
+            Self::Created => "Created",
+            Self::Accepted => "Accepted",
+            Self::NoContent => "No Content",
             Self::MovedPermanently => "Moved Permanently",
             Self::Found => "Found",
+            Self::SeeOther => "See Other",
             Self::NotModified => "Not Modified",
+            Self::TemporaryRedirect => "Temporary Redirect",
+            Self::PermanentRedirect => "Permanent Redirect",
             Self::BadRequest => "Bad Request",
+            Self::Unauthorized => "Unauthorized",
             Self::Forbidden => "Forbidden",
             Self::NotFound => "Not Found",
             Self::MethodNotAllowed => "Method Not Allowed",
+            Self::Conflict => "Conflict",
+            Self::Gone => "Gone",
+            Self::LengthRequired => "Length Required",
+            Self::PayloadTooLarge => "Payload Too Large",
+            Self::UriTooLong => "URI Too Long",
+            Self::UnsupportedMediaType => "Unsupported Media Type",
+            Self::UnprocessableEntity => "Unprocessable Entity",
+            Self::TooManyRequests => "Too Many Requests",
             Self::InternalServerError => "Internal Server Error",
+            Self::NotImplemented => "Not Implemented",
+            Self::BadGateway => "Bad Gateway",
             Self::ServiceUnavailable => "Service Unavailable",
+            Self::GatewayTimeout => "Gateway Timeout",
         }
     }
 
@@ -621,16 +692,36 @@ impl StatusCode {
     #[must_use]
     pub const fn status_line(self) -> &'static [u8] {
         match self {
+            Self::Continue => b"HTTP/1.1 100 Continue\r\n",
+            Self::SwitchingProtocols => b"HTTP/1.1 101 Switching Protocols\r\n",
             Self::Ok => b"HTTP/1.1 200 OK\r\n",
+            Self::Created => b"HTTP/1.1 201 Created\r\n",
+            Self::Accepted => b"HTTP/1.1 202 Accepted\r\n",
+            Self::NoContent => b"HTTP/1.1 204 No Content\r\n",
             Self::MovedPermanently => b"HTTP/1.1 301 Moved Permanently\r\n",
             Self::Found => b"HTTP/1.1 302 Found\r\n",
+            Self::SeeOther => b"HTTP/1.1 303 See Other\r\n",
             Self::NotModified => b"HTTP/1.1 304 Not Modified\r\n",
+            Self::TemporaryRedirect => b"HTTP/1.1 307 Temporary Redirect\r\n",
+            Self::PermanentRedirect => b"HTTP/1.1 308 Permanent Redirect\r\n",
             Self::BadRequest => b"HTTP/1.1 400 Bad Request\r\n",
+            Self::Unauthorized => b"HTTP/1.1 401 Unauthorized\r\n",
             Self::Forbidden => b"HTTP/1.1 403 Forbidden\r\n",
             Self::NotFound => b"HTTP/1.1 404 Not Found\r\n",
             Self::MethodNotAllowed => b"HTTP/1.1 405 Method Not Allowed\r\n",
+            Self::Conflict => b"HTTP/1.1 409 Conflict\r\n",
+            Self::Gone => b"HTTP/1.1 410 Gone\r\n",
+            Self::LengthRequired => b"HTTP/1.1 411 Length Required\r\n",
+            Self::PayloadTooLarge => b"HTTP/1.1 413 Payload Too Large\r\n",
+            Self::UriTooLong => b"HTTP/1.1 414 URI Too Long\r\n",
+            Self::UnsupportedMediaType => b"HTTP/1.1 415 Unsupported Media Type\r\n",
+            Self::UnprocessableEntity => b"HTTP/1.1 422 Unprocessable Entity\r\n",
+            Self::TooManyRequests => b"HTTP/1.1 429 Too Many Requests\r\n",
             Self::InternalServerError => b"HTTP/1.1 500 Internal Server Error\r\n",
+            Self::NotImplemented => b"HTTP/1.1 501 Not Implemented\r\n",
+            Self::BadGateway => b"HTTP/1.1 502 Bad Gateway\r\n",
             Self::ServiceUnavailable => b"HTTP/1.1 503 Service Unavailable\r\n",
+            Self::GatewayTimeout => b"HTTP/1.1 504 Gateway Timeout\r\n",
         }
     }
 }

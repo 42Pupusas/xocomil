@@ -65,6 +65,7 @@ pub mod error;
 pub mod headers;
 pub mod request;
 pub mod response;
+pub(crate) mod scan;
 pub(crate) mod validate;
 
 pub use error::{BodyErrorKind, Error, ParseErrorKind, ReadError};

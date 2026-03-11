@@ -246,26 +246,6 @@ fn skip_trailers(reader: &mut impl BufRead) -> Result<(), Error> {
     }
 }
 
-/// Stream a Content-Length body from `source` to `writer`.
-fn stream_content_length(
-    source: &mut impl Read,
-    writer: &mut impl Write,
-    content_length: u64,
-    max_body_size: u64,
-) -> Result<u64, Error> {
-    if content_length > max_body_size {
-        return Err(Error::from(BodyErrorKind::BodyTooLarge));
-    }
-    if content_length == 0 {
-        return Ok(0);
-    }
-    let copied = io::copy(&mut source.take(content_length), writer).map_err(map_io_err)?;
-    if copied < content_length {
-        return Err(Error::from(BodyErrorKind::UnexpectedEof));
-    }
-    Ok(content_length)
-}
-
 /// Stream a chunked body from `source` to `writer`, decoding on the fly.
 fn stream_chunked(
     source: &mut impl BufRead,
@@ -336,11 +316,36 @@ pub fn stream_body(
     match kind {
         BodyKind::None => Ok(0),
         BodyKind::ContentLength(len) => {
-            let mut source = io::Cursor::new(prefetch).chain(reader);
-            stream_content_length(&mut source, writer, len, max_body_size)
+            if len > max_body_size {
+                return Err(Error::from(BodyErrorKind::BodyTooLarge));
+            }
+            let prefetch_len = u64::try_from(prefetch.len()).unwrap_or(u64::MAX);
+            let pre_len = prefetch_len.min(len);
+            // pre_len <= prefetch.len() (a usize), so this cast is safe.
+            #[allow(clippy::cast_possible_truncation)]
+            let pre_bytes = pre_len as usize;
+            if pre_bytes > 0 {
+                writer
+                    .write_all(&prefetch[..pre_bytes])
+                    .map_err(map_io_err)?;
+            }
+            let remaining = len - pre_len;
+            if remaining == 0 {
+                return Ok(len);
+            }
+            let copied =
+                io::copy(&mut reader.take(remaining), writer).map_err(map_io_err)?;
+            if copied < remaining {
+                return Err(Error::from(BodyErrorKind::UnexpectedEof));
+            }
+            Ok(len)
         }
         BodyKind::Chunked => {
-            let mut source = io::Cursor::new(prefetch).chain(reader);
+            // For chunked encoding, prefetch may contain partial chunk
+            // framing, so we must feed it through the chunk decoder.
+            // Use a BufReader over the chain to provide BufRead.
+            let cursor = io::Cursor::new(prefetch);
+            let mut source = io::BufReader::new(cursor.chain(reader));
             stream_chunked(&mut source, writer, max_body_size)
         }
     }

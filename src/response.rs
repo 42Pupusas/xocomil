@@ -405,16 +405,36 @@ mod tests {
     #[test]
     fn all_status_codes() {
         for (status, expected) in [
+            (StatusCode::Continue, "100 Continue"),
+            (StatusCode::SwitchingProtocols, "101 Switching Protocols"),
             (StatusCode::Ok, "200 OK"),
+            (StatusCode::Created, "201 Created"),
+            (StatusCode::Accepted, "202 Accepted"),
+            (StatusCode::NoContent, "204 No Content"),
             (StatusCode::MovedPermanently, "301 Moved Permanently"),
             (StatusCode::Found, "302 Found"),
+            (StatusCode::SeeOther, "303 See Other"),
             (StatusCode::NotModified, "304 Not Modified"),
+            (StatusCode::TemporaryRedirect, "307 Temporary Redirect"),
+            (StatusCode::PermanentRedirect, "308 Permanent Redirect"),
             (StatusCode::BadRequest, "400 Bad Request"),
+            (StatusCode::Unauthorized, "401 Unauthorized"),
             (StatusCode::Forbidden, "403 Forbidden"),
             (StatusCode::NotFound, "404 Not Found"),
             (StatusCode::MethodNotAllowed, "405 Method Not Allowed"),
+            (StatusCode::Conflict, "409 Conflict"),
+            (StatusCode::Gone, "410 Gone"),
+            (StatusCode::LengthRequired, "411 Length Required"),
+            (StatusCode::PayloadTooLarge, "413 Payload Too Large"),
+            (StatusCode::UriTooLong, "414 URI Too Long"),
+            (StatusCode::UnsupportedMediaType, "415 Unsupported Media Type"),
+            (StatusCode::UnprocessableEntity, "422 Unprocessable Entity"),
+            (StatusCode::TooManyRequests, "429 Too Many Requests"),
             (StatusCode::InternalServerError, "500 Internal Server Error"),
+            (StatusCode::NotImplemented, "501 Not Implemented"),
+            (StatusCode::BadGateway, "502 Bad Gateway"),
             (StatusCode::ServiceUnavailable, "503 Service Unavailable"),
+            (StatusCode::GatewayTimeout, "504 Gateway Timeout"),
         ] {
             let resp = render_empty(Response::new(status));
             assert!(
