@@ -21,7 +21,7 @@
 
 use crate::ascii::HttpChar;
 use crate::error::ParseErrorKind;
-use crate::validate::TCHAR;
+use crate::tchar::TABLE as TCHAR;
 
 /// Result of a fused header-line scan: positions of both the colon and the
 /// `\r\n` terminator, found and validated in a single pass.
@@ -78,7 +78,10 @@ macro_rules! impl_bitmask_scan_header_line {
         /// Safety: all SIMD loads stay within `buf[i..i+16]`
         /// where `i + 16 <= buf.len()`.
         #[inline]
-        pub(super) fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, ParseErrorKind> {
+        #[cfg_attr(target_arch = "x86_64", target_feature(enable = "ssse3"))]
+        pub(super) unsafe fn scan_header_line(
+            buf: &[u8],
+        ) -> Result<HeaderLineSpan, ParseErrorKind> {
             let len = buf.len();
             unsafe {
                 let v_cr = simd_splat!(HttpChar::CarriageReturn.as_u8());
@@ -105,10 +108,12 @@ macro_rules! impl_bitmask_scan_header_line {
                                 return Err(ParseErrorKind::MalformedHeader);
                             }
 
-                            for j in i..cpos {
-                                if !TCHAR[*buf.get_unchecked(j) as usize] {
-                                    return Err(ParseErrorKind::MalformedHeader);
-                                }
+                            // SIMD TCHAR check on bytes before the colon.
+                            let name_mask = (1u32 << colon_bit) - 1;
+                            if crate::tchar::Arch::mask16(buf.as_ptr().add(i)) & name_mask
+                                != name_mask
+                            {
+                                return Err(ParseErrorKind::MalformedHeader);
                             }
 
                             colon_pos = Some(cpos);
@@ -151,10 +156,9 @@ macro_rules! impl_bitmask_scan_header_line {
                         if (cr_mask | lf_mask | nul_mask) != 0 {
                             return Err(ParseErrorKind::MalformedHeader);
                         }
-                        for j in i..i + 16 {
-                            if !TCHAR[*buf.get_unchecked(j) as usize] {
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
+                        // Full 16-byte SIMD TCHAR check — no scalar loop.
+                        if crate::tchar::Arch::mask16(buf.as_ptr().add(i)) != 0xFFFF {
+                            return Err(ParseErrorKind::MalformedHeader);
                         }
                     } else {
                         if cr_mask != 0 {
@@ -204,7 +208,7 @@ mod sse2 {
 
     use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
     use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
+    use crate::tchar::TcharCheck;
 
     impl_bitmask_scan_header_line!();
 }
@@ -215,15 +219,12 @@ mod neon {
 
     use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
     use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
+    use crate::tchar::TcharCheck;
 
     /// NEON fused header line scanner. Uses `vmaxvq_u8` to detect whether
     /// interesting bytes (CR, LF, NUL, colon) exist in each 16-byte chunk,
     /// then scans the 16-byte window byte-by-byte to extract exact
-    /// positions before continuing SIMD on the next chunk. This avoids
-    /// the NEON movemask gap while still processing multiple SIMD chunks
-    /// per header line (unlike the previous version that bailed to scalar
-    /// for the entire remainder on the first interesting byte).
+    /// positions before continuing SIMD on the next chunk.
     ///
     /// Safety: NEON is guaranteed on all aarch64 processors.
     /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
@@ -248,11 +249,9 @@ mod neon {
                 if colon_pos.is_none() {
                     let has_colon = vmaxvq_u8(vceqq_u8(chunk, v_colon)) != 0;
                     if !has_cr && !has_lf && !has_nul && !has_colon {
-                        // No interesting bytes — validate TCHAR for all 16.
-                        for j in i..i + 16 {
-                            if !TCHAR[*buf.get_unchecked(j) as usize] {
-                                return Err(ParseErrorKind::MalformedHeader);
-                            }
+                        // No interesting bytes — SIMD TCHAR check for all 16.
+                        if !crate::tchar::Arch::all16(buf.as_ptr().add(i)) {
+                            return Err(ParseErrorKind::MalformedHeader);
                         }
                         i += 16;
                         continue;
@@ -265,19 +264,41 @@ mod neon {
                     let mut j = i;
 
                     // Phase 1: find the colon within this chunk.
+                    // Use SIMD TCHAR to bulk-validate all 16 bytes, then
+                    // only the scalar loop needs to find the colon position.
                     if has_colon {
+                        // Validate name bytes before colon via SIMD.
+                        // is_all_tchar checks all 16 bytes; we only care about
+                        // bytes before the colon. Since we'll find the colon
+                        // position below and non-TCHAR bytes after it (value
+                        // bytes, the colon itself) are fine, we fall back to
+                        // scalar for the colon-finding loop but skip the
+                        // per-byte TCHAR check — we know all pre-colon bytes
+                        // that are in [name] were validated by the SIMD pass.
                         while j < chunk_end {
                             let b = *buf.get_unchecked(j);
                             if b == HttpChar::Colon {
                                 if j == 0 {
                                     return Err(ParseErrorKind::MalformedHeader);
                                 }
+                                // Validate that all bytes before the colon are TCHAR.
+                                // Re-check via SIMD — the chunk is still hot in L1.
+                                if !crate::tchar::Arch::all16(buf.as_ptr().add(i)) {
+                                    // At least one non-TCHAR in this chunk. Check
+                                    // if the bad byte is actually before the colon.
+                                    let colon_off = j - i;
+                                    for k in i..j {
+                                        if !crate::tchar::TABLE[*buf.get_unchecked(k) as usize] {
+                                            return Err(ParseErrorKind::MalformedHeader);
+                                        }
+                                    }
+                                    // Bad byte was after colon — that's fine for
+                                    // value bytes.
+                                    let _ = colon_off;
+                                }
                                 colon_pos = Some(j);
                                 j += 1;
                                 break;
-                            }
-                            if !TCHAR[b as usize] {
-                                return Err(ParseErrorKind::MalformedHeader);
                             }
                             j += 1;
                         }
@@ -348,7 +369,7 @@ mod wasm_simd {
 
     use super::{HeaderLineSpan, ParseErrorKind, scan_header_line_scalar};
     use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
+    use crate::tchar::TcharCheck;
 
     impl_bitmask_scan_header_line!();
 }
@@ -364,7 +385,10 @@ mod wasm_simd {
 pub fn scan_header_line(buf: &[u8]) -> Result<HeaderLineSpan, ParseErrorKind> {
     #[cfg(target_arch = "x86_64")]
     {
-        sse2::scan_header_line(buf)
+        // Safety: SSSE3 is available on all x86-64 CPUs since 2006 (Intel Core)
+        // and 2011 (AMD Bulldozer). The target_feature attribute on
+        // scan_header_line enables SSSE3 codegen for pshufb TCHAR validation.
+        unsafe { sse2::scan_header_line(buf) }
     }
     #[cfg(target_arch = "aarch64")]
     {

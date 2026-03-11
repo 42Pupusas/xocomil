@@ -6,29 +6,6 @@
 
 use crate::ascii::HttpChar;
 
-/// Lookup table for valid HTTP token characters (RFC 7230 §3.2.6).
-/// Index by byte value; `true` means the byte is a valid `tchar`.
-///
-/// ```text
-/// tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+"
-///       / "-" / "." / "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
-/// ```
-#[allow(clippy::cast_possible_truncation)]
-pub static TCHAR: [bool; 256] = {
-    let mut t = [false; 256];
-    let mut i = 0u16;
-    while i < 256 {
-        t[i as usize] = matches!(
-            i as u8,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
-                | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-                | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
-        );
-        i += 1;
-    }
-    t
-};
-
 /// Extension trait providing HTTP validation on byte slices.
 ///
 /// All methods are pure predicates — they return `bool` so callers can
@@ -76,51 +53,6 @@ pub trait HttpValidate {
 /// intrinsics before invoking this macro.
 macro_rules! impl_bitmask_validate {
     () => {
-        /// Safety: all SIMD loads stay within `buf[i..i+16]`
-        /// where `i + 16 <= buf.len()`.
-        ///
-        /// Fast-rejects bytes outside `[0x21, 0x7E]` via SIMD range check,
-        /// then validates the remainder against the TCHAR table.
-        #[inline]
-        pub(super) fn is_valid_token(buf: &[u8]) -> bool {
-            let len = buf.len();
-            unsafe {
-                let min_valid = simd_splat!(0x21u8); // '!' — lowest TCHAR
-                let del = simd_splat!(HttpChar::Delete.as_u8());
-                let mut i = 0;
-
-                // SIMD fast path: reject any byte < 0x21 or == 0x7F.
-                // All valid TCHARs fall in [0x21, 0x7E], but not all bytes
-                // in that range are TCHARs. If the SIMD check passes (all
-                // bytes in range), validate against the TCHAR table.
-                while i + 16 <= len {
-                    let chunk = simd_load!(buf.as_ptr().add(i));
-                    let not_ctrl = simd_cmpeq!(simd_max_epu8!(chunk, min_valid), chunk);
-                    let is_del = simd_cmpeq!(chunk, del);
-                    let good = simd_andnot!(is_del, not_ctrl);
-                    if simd_bitmask!(good) != 0xFFFF {
-                        return false;
-                    }
-                    // All bytes in [0x21, 0x7E] — check against TCHAR table.
-                    for j in i..i + 16 {
-                        if !TCHAR[*buf.get_unchecked(j) as usize] {
-                            return false;
-                        }
-                    }
-                    i += 16;
-                }
-
-                while i < len {
-                    if !TCHAR[*buf.get_unchecked(i) as usize] {
-                        return false;
-                    }
-                    i += 1;
-                }
-
-                true
-            }
-        }
-
         /// Safety: all SIMD loads stay within `buf[i..i+16]`
         /// where `i + 16 <= buf.len()`.
         #[inline]
@@ -206,7 +138,6 @@ mod sse2 {
     crate::simd::define_simd_primitives!();
 
     use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
 
     impl_bitmask_validate!();
 }
@@ -218,47 +149,6 @@ mod neon {
     };
 
     use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
-
-    /// Safety: NEON is guaranteed on all aarch64 processors.
-    /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
-    ///
-    /// SIMD fast-rejects bytes outside `[0x21, 0x7E]`, then validates
-    /// the 16-byte chunk against the TCHAR table.
-    #[inline]
-    pub(super) fn is_valid_token(buf: &[u8]) -> bool {
-        let len = buf.len();
-        unsafe {
-            let min_valid = vdupq_n_u8(0x21);
-            let del = vdupq_n_u8(HttpChar::Delete.as_u8());
-            let mut i = 0;
-
-            while i + 16 <= len {
-                let chunk = vld1q_u8(buf.as_ptr().add(i));
-                let not_ctrl = vcgeq_u8(chunk, min_valid);
-                let is_del = vceqq_u8(chunk, del);
-                let good = vbicq_u8(not_ctrl, is_del);
-                if vminvq_u8(good) == 0 {
-                    return false;
-                }
-                for j in i..i + 16 {
-                    if !TCHAR[*buf.get_unchecked(j) as usize] {
-                        return false;
-                    }
-                }
-                i += 16;
-            }
-
-            while i < len {
-                if !TCHAR[*buf.get_unchecked(i) as usize] {
-                    return false;
-                }
-                i += 1;
-            }
-
-            true
-        }
-    }
 
     /// Safety: NEON is guaranteed on all aarch64 processors.
     /// All loads stay within `buf[i..i+16]` where `i + 16 <= buf.len()`.
@@ -333,7 +223,6 @@ mod wasm_simd {
     crate::simd::define_simd_primitives!();
 
     use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
 
     impl_bitmask_validate!();
 }
@@ -345,12 +234,6 @@ mod wasm_simd {
 )))]
 mod scalar {
     use crate::ascii::HttpChar;
-    use crate::validate::TCHAR;
-
-    #[inline]
-    pub(super) fn is_valid_token(buf: &[u8]) -> bool {
-        buf.iter().all(|&b| TCHAR[b as usize])
-    }
 
     #[inline]
     pub(super) fn is_valid_header_value(buf: &[u8]) -> bool {
@@ -390,7 +273,8 @@ macro_rules! dispatch {
 impl HttpValidate for [u8] {
     #[inline]
     fn is_valid_token(&self) -> bool {
-        !self.is_empty() && dispatch!(is_valid_token, self)
+        use crate::tchar::{Arch, TcharCheck};
+        Arch::is_valid_token(self)
     }
 
     #[inline]

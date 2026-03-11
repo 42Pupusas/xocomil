@@ -7,11 +7,13 @@
 
 /// Define SIMD primitive macros and `use` imports for the current target.
 ///
-/// On SSE2 (x86-64): wraps `_mm_*` intrinsics.
+/// On x86-64: wraps `_mm_*` intrinsics (SSE2).
 /// On wasm SIMD (wasm32 + simd128): wraps `u8x16_*` / `v128_*` intrinsics.
+/// SSSE3 (pshufb) TCHAR validation lives in [`crate::tchar`].
 ///
 /// Produces: `simd_splat!`, `simd_load!`, `simd_mask!` (cmpeq+bitmask),
-/// `simd_cmpeq!`, `simd_bitmask!`, `simd_or!`, `simd_max_epu8!`, `simd_andnot!`.
+/// `simd_cmpeq!`, `simd_bitmask!`, `simd_or!`, `simd_max_epu8!`,
+/// `simd_andnot!`.
 macro_rules! define_simd_primitives {
     () => {
         #[cfg(target_arch = "x86_64")]
